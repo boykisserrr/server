@@ -177,11 +177,21 @@ async fn dispatch(State(ds): State<DispatchState>, req: Request<Body>) -> Respon
     let raw_path = req.uri().path().to_string();
     let query = req.uri().query().map(str::to_string);
 
-    // The root path always serves the nameserver document. The HTML status page
-    // lives at /landing so browser requests to / do not hide the discovery JSON.
+    // The HTML status page lives at /landing.
     if raw_path == "/landing" {
         return with_cors(Html(landing_page(&ds.state)).into_response());
     }
+    let is_besthttp = req
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ua| ua.to_ascii_lowercase().contains("besthttp"));
+    let wants_html = req.method() == Method::GET
+        && req
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|accept| accept.to_ascii_lowercase().contains("text/html"));
     if raw_path == "/favicon.ico" {
         return StatusCode::NO_CONTENT.into_response();
     }
@@ -217,7 +227,17 @@ async fn dispatch(State(ds): State<DispatchState>, req: Request<Body>) -> Respon
             None => (trimmed, "/".to_string()),
         };
         if raw_path == "/" {
-            selected = Some(("ns", "/".to_string()));
+            // The Rec Room client (BestHTTP) gets the nameserver document at the root.
+            // Browsers and other tools get the public website instead.
+            if is_besthttp {
+                selected = Some(("ns", "/".to_string()));
+            } else {
+                selected = Some(("www", "/".to_string()));
+            }
+        } else if wants_html && !raw_path.starts_with("/www") {
+            // Browser page navigation on the root domain stays on the root paths
+            // (for example /rooms or /download) instead of moving under /www.
+            selected = Some(("www", raw_path.clone()));
         } else if let Some(svc) = canonical_service(&first.to_ascii_lowercase()) {
             selected = Some((svc, rest));
         } else if trimmed == "health" || trimmed == "status" {
