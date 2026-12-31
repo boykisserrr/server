@@ -1517,6 +1517,12 @@ async fn rooms_owned_by_account(
 
 async fn rooms_create(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let id = account_id(&state, &headers).await?;
+    if !state.config.allow_room_creation && !caller_is_staff(&state, &headers) {
+        return json_status(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Room creation is disabled on this server." }),
+        );
+    }
     let fields = parse_body(&headers, &body)?;
     let name = form_first(&fields, "name")
         .or_else(|| form_first(&fields, "Name"))
@@ -1540,7 +1546,10 @@ async fn rooms_create(State(state): State<AppState>, headers: HeaderMap, body: B
     let room_id = next_room_id(&conn)?;
     let all = load_all_rooms(&conn)?;
     if find_room_by_name(&all, &name).is_some() {
-        return bad_request("A room with that name already exists.");
+        return json_status(
+            StatusCode::CONFLICT,
+            json!({ "error": "A room with that name already exists." }),
+        );
     }
     let sub_id = next_subroom_id(&conn, &all);
     let room = json!({
@@ -1946,6 +1955,15 @@ async fn room_clone(
             );
         }
     };
+    if !state.config.allow_room_creation && !caller_is_staff(&state, &headers) {
+        return json_status(
+            StatusCode::OK,
+            json!(room_envelope(
+                None,
+                "Room creation is disabled on this server."
+            )),
+        );
+    }
     let fields = parse_body(&headers, &body).unwrap_or_default();
     let name = form_first(&fields, "name")
         .or_else(|| query_get(uri.query(), "name"))
@@ -2484,6 +2502,12 @@ async fn room_anticheat_put(
     body: Bytes,
 ) -> ApiResult {
     let caller = account_id(&state, &headers).await?;
+    if !state.config.allow_room_creation && !caller_is_staff(&state, &headers) {
+        return json_status(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Room creation is disabled on this server." }),
+        );
+    }
     let fields = parse_body(&headers, &body).unwrap_or_default();
     let conn = state.db.lock().await;
     let Some(mut room) = load_room(&conn, room_id)? else {

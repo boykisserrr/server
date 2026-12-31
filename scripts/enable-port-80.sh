@@ -22,7 +22,7 @@ if [ -f "$NGINX_CONF" ]; then
 fi
 
 cat > "$NGINX_CONF" <<'CONF'
-# Local RecFlare Rust server on the bare LAN IP, HTTP and HTTPS.
+# Local RustRec server on the bare LAN IP, HTTP and HTTPS.
 map $http_upgrade $recflare_conn_upgrade {
     default upgrade;
     ''      close;

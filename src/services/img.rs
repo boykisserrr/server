@@ -16,8 +16,8 @@ use crate::{
 };
 
 const IMG_CACHE_CONTROL: &str = "public, max-age=2592000, immutable";
-const FALLBACK: &[u8] = include_bytes!("../../assets/media/img/DefaultProfileImage.jpg");
-const DEFAULT_KEY: &str = "DefaultProfileImage.jpg";
+const FALLBACK: &[u8] = include_bytes!("../../assets/media/img/rustrec.png");
+const DEFAULT_KEY: &str = "rustrec.png";
 
 async fn health() -> Json<Value> {
     Json(json!({ "service": "img", "status": "ok" }))
@@ -38,6 +38,8 @@ fn static_file(key: &str) -> Option<(&'static str, Vec<u8>)> {
         "image/gif"
     } else if lower.ends_with(".webp") {
         "image/webp"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
     } else {
         return None;
     };
@@ -116,7 +118,7 @@ async fn serve_image(
         }
         match found {
             Some(hit) => hit,
-            None => (FALLBACK.to_vec(), "image/jpeg"),
+            None => (FALLBACK.to_vec(), "image/png"),
         }
     };
 

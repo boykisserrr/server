@@ -148,7 +148,7 @@ pub struct Account {
 }
 
 fn default_profile_image() -> String {
-    "DefaultProfileImage.jpg".to_string()
+    "rustrec.png".to_string()
 }
 
 fn default_created_at() -> String {

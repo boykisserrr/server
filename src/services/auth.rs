@@ -345,11 +345,11 @@ async fn connect_token(
 
     match grant.as_str() {
         "create_account" => {
-            let is_password_path = platform_auth.is_empty() && platform_id.is_empty();
-            if is_password_path
-                && !state.config.allow_password_signup
-                && !state.config.allow_insecure_signup
-            {
+            // Upstream treats create_account with no numeric platform as password signup.
+            let platform_asserted = form_first(&fields, "platform")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .is_some();
+            if !platform_asserted && !state.config.allow_password_signup {
                 return Err(ApiError::message(
                     StatusCode::BAD_REQUEST,
                     "invalid_grant",

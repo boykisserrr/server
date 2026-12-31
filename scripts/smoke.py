@@ -37,7 +37,7 @@ s, v = req('GET', '/'); check('root discovery', s == 200 and 'Auth' in v and v['
 s, v = req('GET', '/health'); check('health', s == 200 and v['status'] == 'ok', v)
 s, v = req('GET', '/ns/'); check('ns', s == 200 and v['Rooms'] == BASE + '/rooms', v)
 s, v = req('GET', '/', headers={'Accept': 'text/html'}); check('root discovery browser accept', s == 200 and isinstance(v, dict) and v.get('Auth', '').endswith('/auth'), (s, v))
-s, v = req('GET', '/landing'); check('landing page', s == 200 and 'RecFlare' in v, s)
+s, v = req('GET', '/landing'); check('landing page', s == 200 and 'RustRec' in v, s)
 
 # auth: seeded admin password + refresh + roles + eac + cached login stubs
 s, login = req('POST', '/auth/connect/token', {'grant_type': 'password', 'username': 'admin', 'password': 'admin', 'ver': '20230414'}, form=True)

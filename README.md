@@ -1,6 +1,6 @@
-# RecFlare Rust
+# RustRec
 
-A Rust rewrite of [RecFlare](https://github.com/recflare/server), the private-server
+RustRec is a Rust rewrite of [RecFlare](https://github.com/recflare/server), the private-server
 implementation of the Rec Room backend. This repository is a fork of `recflare/server`:
 the TypeScript Cloudflare Workers monorepo was replaced with one asynchronous Rust
 binary that runs locally on your computer.

@@ -285,7 +285,7 @@ fn landing_page(state: &AppState) -> String {
     format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RecFlare Rust</title>
+<title>RustRec</title>
 <style>
 :root {{ color-scheme: dark; --bg:#10131a; --card:#181d27; --text:#eef2f8; --muted:#98a2b3; --accent:#ff7a45; }}
 * {{ box-sizing:border-box; }}
@@ -303,8 +303,8 @@ ul {{ columns:3; padding-left:20px; }} a {{ color:#ffa27a; }}
 .note {{ border-left:3px solid var(--accent); padding:8px 14px; background:#231a17; border-radius:4px; }}
 </style></head>
 <body><main>
-<h1>RecFlare <span style="color:var(--accent)">Rust</span></h1>
-<p class="lead">Local Rec Room private server. This is the Rust rewrite of the RecFlare server.</p>
+<h1><span style="color:var(--accent)">Rust</span>Rec</h1>
+<p class="lead">RustRec is a Rust revival of the RecFlare private Rec Room server.</p>
 <div class="cards">
   <div class="card"><h3>Status</h3><div class="value">Running</div></div>
   <div class="card"><h3>Public URL</h3><div class="value"><code>{base}</code></div></div>
@@ -337,7 +337,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let state = AppState::new(config)?;
     let app = build_app(state);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!("RecFlare Rust listening on http://{addr} (public URL: {public_url})");
+    tracing::info!("RustRec listening on http://{addr} (public URL: {public_url})");
     axum::serve(listener, app).await?;
     Ok(())
 }

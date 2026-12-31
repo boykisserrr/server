@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and run RecFlare Rust. Extra arguments are passed to the server binary.
+# Build and run RustRec. Extra arguments are passed to the server binary.
 set -euo pipefail
 cd "$(dirname "$0")"
 if [ ! -f Cargo.toml ]; then
