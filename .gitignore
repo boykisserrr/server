@@ -46,6 +46,13 @@ yarn-error.log*
 .DS_Store
 *.pem
 
+# Rust build output and local data
+/target/
+/data/
+*.db
+*.db-shm
+*.db-wal
+
 # Agents
 .claude/settings.local.json
 
