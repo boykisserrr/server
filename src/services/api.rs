@@ -4089,11 +4089,7 @@ fn invention_blob_hash(conn: &Connection, blob: &str) -> Option<String> {
     .map(|data| base64_sha256(&data))
 }
 
-fn invention_version_bare(conn: &Connection, inv: &Value) -> Value {
-    let mut version = inv
-        .get("CurrentVersion")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+fn invention_version_from(conn: &Connection, inv: &Value, mut version: Value) -> Value {
     let Some(map) = version.as_object_mut() else {
         return json!({});
     };
@@ -4133,6 +4129,89 @@ fn invention_version_bare(conn: &Connection, inv: &Value) -> Value {
     map.entry("CreatedAt".to_string())
         .or_insert_with(|| inv.get("CreatedAt").cloned().unwrap_or(json!("")));
     version
+}
+fn invention_version_bare(conn: &Connection, inv: &Value) -> Value {
+    invention_version_from(
+        conn,
+        inv,
+        inv.get("CurrentVersion")
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+    )
+}
+fn invention_past_versions(inv: &Value) -> Vec<Value> {
+    inv.get("PastVersions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+fn invention_version_number(conn: &Connection, inv: &Value, number: i64) -> Option<Value> {
+    let current = inv
+        .get("CurrentVersionNumber")
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    if number == 0 || number == current {
+        return Some(invention_version_bare(conn, inv));
+    }
+    invention_past_versions(inv)
+        .into_iter()
+        .find(|v| v.get("VersionNumber").and_then(Value::as_i64) == Some(number))
+        .map(|v| invention_version_from(conn, inv, v))
+}
+fn invention_fail(error: &str) -> Value {
+    json!({ "Value": null, "Success": false, "Error": error, "error_id": null })
+}
+fn v9_error(status: StatusCode, error: &str) -> Response {
+    (status, Json(invention_fail(error))).into_response()
+}
+fn json_i64_list(obj: &Map<String, Value>, keys: &[&str]) -> Option<Vec<i64>> {
+    for key in keys {
+        if let Some(Value::Array(items)) = obj.get(*key) {
+            return Some(
+                items
+                    .iter()
+                    .filter_map(|v| {
+                        v.as_i64()
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                    })
+                    .collect(),
+            );
+        }
+    }
+    None
+}
+fn json_string_list(obj: &Map<String, Value>, keys: &[&str]) -> Option<Vec<String>> {
+    for key in keys {
+        if let Some(Value::Array(items)) = obj.get(*key) {
+            return Some(
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect(),
+            );
+        }
+    }
+    None
+}
+fn parse_tag_request(obj: &Map<String, Value>) -> Option<Vec<Value>> {
+    let req = obj
+        .get("tagsRequest")
+        .or_else(|| obj.get("TagsRequest"))?
+        .as_object()?;
+    let mut out = Vec::new();
+    for (key, typ) in [("AutoTags", 2), ("CustomTags", 0)] {
+        if let Some(Value::Array(items)) = req.get(key) {
+            for item in items {
+                if let Some(tag) = item.as_str() {
+                    let tag = tag.trim();
+                    if !tag.is_empty() && tag.chars().count() <= 15 {
+                        out.push(json!({ "Tag": tag, "Type": typ }));
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Add the flat fields the 2025 Maker Pen client reads from invention lists.
@@ -4206,21 +4285,18 @@ async fn invention_save_v9(
     body: Bytes,
 ) -> ApiResult {
     let Some(creator) = optional_claims(&state, &headers).and_then(|c| c.account_id()) else {
-        return Ok(internal_unauthorized());
+        return Ok(v9_error(StatusCode::UNAUTHORIZED, "Unauthorized"));
     };
     let b = body_json(&body);
     let Some(obj) = b.as_object() else {
-        return Ok(err_envelope(StatusCode::BAD_REQUEST, "Invalid body"));
+        return ok(invention_fail("Invalid request body"));
     };
     let blob = json_str(obj, &["inventionDataFilename"])
         .unwrap_or("")
         .trim()
         .to_string();
     if blob.is_empty() {
-        return Ok(err_envelope(
-            StatusCode::BAD_REQUEST,
-            "inventionDataFilename is required",
-        ));
+        return ok(invention_fail("inventionDataFilename is required"));
     }
     let name = json_str(obj, &["name"])
         .map(str::trim)
@@ -4244,6 +4320,9 @@ async fn invention_save_v9(
     )?;
     let replication_id = uuid::Uuid::new_v4().to_string();
     let blob_hash = invention_blob_hash(&conn, &blob);
+    let referenced_inventions = json_i64_list(obj, &["referencedInventions"]).unwrap_or_default();
+    let referenced_assets = json_string_list(obj, &["referencedUnityAssetIds"]).unwrap_or_default();
+    let tags = parse_tag_request(obj).unwrap_or_default();
     let version = json!({
         "InventionId": id,
         "ReplicationId": replication_id,
@@ -4255,10 +4334,10 @@ async fn invention_save_v9(
         "AICost": json_i64(obj, &["aiCost"]).unwrap_or(0),
         "BlobName": blob,
         "BlobHash": blob_hash,
-        "HasBetaContent": false,
+        "HasBetaContent": json_bool(obj, &["hasBetaContent"]).unwrap_or(false),
         "UgcAccessibility": null,
-        "ReferencedInventions": [],
-        "ReferencedUnityAssetIds": [],
+        "ReferencedInventions": referenced_inventions,
+        "ReferencedUnityAssetIds": referenced_assets,
         "CreatedAt": now
     });
     let inv = json!({
@@ -4292,9 +4371,22 @@ async fn invention_save_v9(
         "Price": 0,
         "AllowTrial": false,
         "HideFromPlayer": false,
-        "ReferencedInventions": [],
-        "Tags": []
+        "ReferencedInventions": referenced_inventions,
+        "ReferencedUnityAssetIds": referenced_assets,
+        "Tags": tags
     });
+    let mut inv = inv;
+    if let Some(map) = inv.as_object_mut() {
+        if let Some(v) = json_str(obj, &["longDescription"]) {
+            map.insert(
+                "LongDescription".into(),
+                json!(v.chars().take(4096).collect::<String>()),
+            );
+        }
+        if let Some(v) = json_i64(obj, &["convertedFromInventionId"]) {
+            map.insert("ConvertedFromInventionId".into(), json!(v));
+        }
+    }
     save_invention(&conn, id, creator, &inv)?;
     ok(invention_envelope(&conn, &inv, &version))
 }
@@ -4319,35 +4411,125 @@ async fn inventions_mine(State(state): State<AppState>, headers: HeaderMap) -> A
     ok(Value::Array(out))
 }
 
-async fn inventions_batch(State(state): State<AppState>, uri: Uri) -> ApiResult {
-    let conn = schema(&state).await?;
-    let mut out = Vec::new();
-    for (k, v) in query_pairs(uri.query()) {
-        if k == "id" {
+fn invention_is_visible(inv: &Value, caller: Option<i64>, staff: bool) -> bool {
+    if staff {
+        return true;
+    }
+    if inv.get("IsPublished").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    caller.is_some() && inv.get("CreatorPlayerId").and_then(Value::as_i64) == caller
+}
+
+fn caller_and_staff(state: &AppState, headers: &HeaderMap) -> (Option<i64>, bool) {
+    match optional_claims(state, headers) {
+        Some(c) => (c.account_id(), c.is_staff()),
+        None => (None, false),
+    }
+}
+
+fn parse_id_values(values: &[(String, String)]) -> Vec<i64> {
+    let mut ids = Vec::new();
+    for (k, v) in values {
+        if k.eq_ignore_ascii_case("id") {
             for part in v.split(',') {
                 if let Ok(id) = part.trim().parse::<i64>() {
-                    if let Some(inv) = load_invention(&conn, id) {
-                        out.push(invention_with_client_fields(&conn, &inv));
-                    }
+                    ids.push(id);
                 }
             }
         }
     }
-    ok(Value::Array(out))
+    ids
+}
+
+fn invention_batch_value(
+    conn: &Connection,
+    ids: &[i64],
+    caller: Option<i64>,
+    staff: bool,
+) -> Value {
+    let mut out = Vec::new();
+    for id in ids {
+        if let Some(inv) = load_invention(conn, *id) {
+            if invention_is_visible(&inv, caller, staff) {
+                out.push(invention_with_client_fields(conn, &inv));
+            }
+        }
+    }
+    Value::Array(out)
+}
+
+async fn inventions_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> ApiResult {
+    let (caller, staff) = caller_and_staff(&state, &headers);
+    let conn = schema(&state).await?;
+    let ids = parse_id_values(&query_pairs(uri.query()));
+    ok(invention_batch_value(&conn, &ids, caller, staff))
+}
+
+async fn inventions_batch_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    let (caller, staff) = caller_and_staff(&state, &headers);
+    let mut ids = Vec::new();
+    if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+        if let Some(obj) = v.as_object() {
+            for key in ["id", "Id", "ids", "Ids"] {
+                match obj.get(key) {
+                    Some(Value::Array(items)) => {
+                        for item in items {
+                            if let Some(id) = item.as_i64().or_else(|| {
+                                item.as_str().and_then(|s| s.trim().parse::<i64>().ok())
+                            }) {
+                                ids.push(id);
+                            }
+                        }
+                    }
+                    Some(Value::String(text)) => {
+                        for part in text.split(',') {
+                            if let Ok(id) = part.trim().parse::<i64>() {
+                                ids.push(id);
+                            }
+                        }
+                    }
+                    Some(v) => {
+                        if let Some(id) = v.as_i64() {
+                            ids.push(id);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    } else {
+        let fields = parse_body_fields(&headers, &body).unwrap_or_default();
+        ids = parse_id_values(&fields);
+    }
+    let conn = schema(&state).await?;
+    ok(invention_batch_value(&conn, &ids, caller, staff))
 }
 
 async fn invention_get(State(state): State<AppState>, uri: Uri) -> ApiResult {
     let id = query_pairs(uri.query())
         .into_iter()
         .find(|(k, _)| k == "inventionId")
-        .and_then(|(_, v)| v.parse::<i64>().ok());
+        .and_then(|(_, v)| v.trim().parse::<i64>().ok());
     let Some(id) = id else {
-        return ok(Value::Null);
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "inventionId is required" })),
+        )
+            .into_response());
     };
     let conn = schema(&state).await?;
     match load_invention(&conn, id) {
         Some(inv) => ok(invention_with_client_fields(&conn, &inv)),
-        None => ok(Value::Null),
+        None => Ok(StatusCode::NOT_FOUND.into_response()),
     }
 }
 
@@ -4360,26 +4542,27 @@ async fn invention_version_get(State(state): State<AppState>, uri: Uri) -> ApiRe
             .and_then(|(_, v)| v.trim().parse::<i64>().ok())
     };
     let Some(id) = find("inventionId") else {
-        return Ok(err_envelope(
+        return Ok((
             StatusCode::BAD_REQUEST,
-            "inventionId is required",
-        ));
+            Json(json!({ "error": "inventionId is required" })),
+        )
+            .into_response());
     };
     let Some(version) = find("version") else {
-        return Ok(err_envelope(StatusCode::BAD_REQUEST, "version is required"));
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "version is required" })),
+        )
+            .into_response());
     };
     let conn = schema(&state).await?;
     let Some(inv) = load_invention(&conn, id) else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
-    let current = inv
-        .get("CurrentVersionNumber")
-        .and_then(Value::as_i64)
-        .unwrap_or(1);
-    if version != 0 && version != current {
-        return Ok(StatusCode::NOT_FOUND.into_response());
+    match invention_version_number(&conn, &inv, version) {
+        Some(v) => ok(v),
+        None => Ok(StatusCode::NOT_FOUND.into_response()),
     }
-    ok(invention_version_bare(&conn, &inv))
 }
 
 async fn invention_versions_list(State(state): State<AppState>, uri: Uri) -> ApiResult {
@@ -4388,16 +4571,23 @@ async fn invention_versions_list(State(state): State<AppState>, uri: Uri) -> Api
         .find(|(k, _)| k.eq_ignore_ascii_case("inventionId"))
         .and_then(|(_, v)| v.trim().parse::<i64>().ok());
     let Some(id) = id else {
-        return Ok(err_envelope(
+        return Ok((
             StatusCode::BAD_REQUEST,
-            "inventionId is required",
-        ));
+            Json(json!({ "error": "inventionId is required" })),
+        )
+            .into_response());
     };
     let conn = schema(&state).await?;
     let Some(inv) = load_invention(&conn, id) else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
-    ok(json!([invention_version_bare(&conn, &inv)]))
+    let mut list: Vec<Value> = invention_past_versions(&inv)
+        .into_iter()
+        .map(|v| invention_version_from(&conn, &inv, v))
+        .collect();
+    list.push(invention_version_bare(&conn, &inv));
+    list.sort_by_key(|v| v.get("VersionNumber").and_then(Value::as_i64).unwrap_or(0));
+    ok(Value::Array(list))
 }
 
 async fn invention_details(State(state): State<AppState>, uri: Uri) -> ApiResult {
@@ -4406,16 +4596,17 @@ async fn invention_details(State(state): State<AppState>, uri: Uri) -> ApiResult
         .find(|(k, _)| k.eq_ignore_ascii_case("inventionId"))
         .and_then(|(_, v)| v.trim().parse::<i64>().ok());
     let Some(id) = id else {
-        return Ok(err_envelope(
+        return Ok((
             StatusCode::BAD_REQUEST,
-            "inventionId is required",
-        ));
+            Json(json!({ "error": "inventionId is required" })),
+        )
+            .into_response());
     };
     let conn = schema(&state).await?;
-    if load_invention(&conn, id).is_none() {
+    let Some(inv) = load_invention(&conn, id) else {
         return Ok(StatusCode::NOT_FOUND.into_response());
-    }
-    ok(json!({ "Tags": [] }))
+    };
+    ok(json!({ "Tags": inv.get("Tags").cloned().unwrap_or_else(|| json!([])) }))
 }
 
 async fn invention_personal_details(
@@ -4430,30 +4621,157 @@ async fn invention_special_tags() -> ApiResult {
     ok(json!({ "AutoTags": [], "AGOnlyTags": [] }))
 }
 
+fn published_inventions(conn: &Connection) -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT data FROM inventions ORDER BY invention_id DESC") {
+        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+            for raw in rows.flatten() {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if v.get("IsPublished").and_then(Value::as_bool) == Some(true)
+                        && v.get("HideFromPlayer").and_then(Value::as_bool) != Some(true)
+                    {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn inventions_search(State(state): State<AppState>, uri: Uri) -> ApiResult {
+    let params = query_pairs(uri.query());
+    let get = |key: &str| {
+        params
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.trim().to_string())
+    };
+    let value = get("value").unwrap_or_default();
+    let skip = get("skip")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let take = get("take")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(100);
+    let conn = schema(&state).await?;
+    let mut creator: Option<i64> = None;
+    let mut text = value.as_str();
+    if let Some(rest) = text.strip_prefix('@') {
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let username = parts.next().unwrap_or("");
+        text = parts.next().unwrap_or("").trim();
+        creator = conn.query_row(
+            "SELECT account_id FROM accounts WHERE lower(json_extract(data, '$.username')) = lower(?1)",
+            [username], |row| row.get::<_, i64>(0),
+        ).optional().ok().flatten();
+        if creator.is_none() {
+            return ok(Value::Array(Vec::new()));
+        }
+    }
+    let terms: Vec<String> = text.split_whitespace().map(|t| t.to_lowercase()).collect();
+    let mut out: Vec<Value> = Vec::new();
+    for inv in published_inventions(&conn) {
+        if let Some(want) = creator {
+            if inv.get("CreatorPlayerId").and_then(Value::as_i64) != Some(want) {
+                continue;
+            }
+        }
+        let hay = format!(
+            "{} {}",
+            inv.get("Name").and_then(Value::as_str).unwrap_or(""),
+            inv.get("Description").and_then(Value::as_str).unwrap_or("")
+        )
+        .to_lowercase();
+        if terms.iter().all(|t| hay.contains(t)) {
+            out.push(invention_with_client_fields(&conn, &inv));
+        }
+    }
+    ok(Value::Array(
+        out.into_iter().skip(skip).take(take).collect(),
+    ))
+}
+
+async fn inventions_from_creators(State(state): State<AppState>, uri: Uri) -> ApiResult {
+    let params = query_pairs(uri.query());
+    let creators = parse_id_values(&params);
+    let get = |key: &str| {
+        params
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .and_then(|(_, v)| v.parse::<usize>().ok())
+    };
+    let skip = get("skip").unwrap_or(0);
+    let take = get("take").unwrap_or(100);
+    if creators.is_empty() {
+        return ok(Value::Array(Vec::new()));
+    }
+    let conn = schema(&state).await?;
+    let out: Vec<Value> = published_inventions(&conn)
+        .into_iter()
+        .filter(|inv| {
+            inv.get("CreatorPlayerId")
+                .and_then(Value::as_i64)
+                .map(|id| creators.contains(&id))
+                .unwrap_or(false)
+        })
+        .map(|inv| invention_with_client_fields(&conn, &inv))
+        .collect();
+    ok(Value::Array(
+        out.into_iter().skip(skip).take(take).collect(),
+    ))
+}
+
+async fn inventions_feed(State(state): State<AppState>) -> ApiResult {
+    let conn = schema(&state).await?;
+    let out: Vec<Value> = published_inventions(&conn)
+        .into_iter()
+        .take(50)
+        .map(|inv| invention_with_client_fields(&conn, &inv))
+        .collect();
+    ok(Value::Array(out))
+}
+
+async fn invention_tag_filters(State(state): State<AppState>) -> ApiResult {
+    let conn = schema(&state).await?;
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for inv in published_inventions(&conn) {
+        if let Some(tags) = inv.get("Tags").and_then(Value::as_array) {
+            for tag in tags {
+                if let Some(name) = tag.get("Tag").and_then(Value::as_str) {
+                    *counts.entry(name.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let mut popular: Vec<(String, usize)> = counts.into_iter().collect();
+    popular.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let popular: Vec<String> = popular.into_iter().take(20).map(|(t, _)| t).collect();
+    let pinned: Vec<String> = popular.iter().take(5).cloned().collect();
+    ok(json!({ "PinnedFilters": pinned, "PopularFilters": popular, "TrendingFilters": null }))
+}
+
 async fn invention_metadata(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult {
     let Some(creator) = optional_claims(&state, &headers).and_then(|c| c.account_id()) else {
-        return Ok(internal_unauthorized());
+        return Ok(v9_error(StatusCode::UNAUTHORIZED, "Unauthorized"));
     };
     let b = body_json(&body);
     let Some(obj) = b.as_object() else {
-        return Ok(err_envelope(StatusCode::BAD_REQUEST, "Invalid body"));
+        return ok(invention_fail("Invalid request body"));
     };
     let Some(id) = json_i64(obj, &["InventionId", "inventionId"]) else {
-        return Ok(err_envelope(
-            StatusCode::BAD_REQUEST,
-            "InventionId is required",
-        ));
+        return ok(invention_fail("InventionId is required"));
     };
     let conn = schema(&state).await?;
     let Some(mut inv) = load_invention(&conn, id) else {
-        return Ok(err_envelope(StatusCode::NOT_FOUND, "Invention not found"));
+        return ok(invention_fail("No such invention"));
     };
     if inv.get("CreatorPlayerId").and_then(Value::as_i64) != Some(creator) {
-        return Ok(err_envelope(StatusCode::FORBIDDEN, "Not your invention"));
+        return ok(invention_fail("Not your invention"));
     }
     let map = inv.as_object_mut().unwrap();
     if let Some(v) = json_str(obj, &["Name", "name"]) {
@@ -4474,6 +4792,9 @@ async fn invention_metadata(
     if let Some(v) = json_str(obj, &["ImageName", "imageName"]) {
         map.insert("ImageName".into(), json!(v));
     }
+    if let Some(tags) = parse_tag_request(obj) {
+        map.insert("Tags".into(), Value::Array(tags));
+    }
     map.insert("ModifiedAt".into(), json!(now_iso()));
     let version = invention_version_bare(&conn, &inv);
     save_invention(&conn, id, creator, &inv)?;
@@ -4486,49 +4807,156 @@ async fn invention_publish(
     body: Bytes,
 ) -> ApiResult {
     let Some(creator) = optional_claims(&state, &headers).and_then(|c| c.account_id()) else {
-        return Ok(internal_unauthorized());
+        return Ok(v9_error(StatusCode::UNAUTHORIZED, "Unauthorized"));
     };
     let b = body_json(&body);
     let Some(obj) = b.as_object() else {
-        return Ok(err_envelope(StatusCode::BAD_REQUEST, "Invalid body"));
+        return ok(invention_fail("Invalid request body"));
     };
     let Some(id) = json_i64(obj, &["InventionId", "inventionId"]) else {
-        return Ok(err_envelope(
-            StatusCode::BAD_REQUEST,
-            "InventionId is required",
-        ));
+        return ok(invention_fail("InventionId is required"));
     };
     let conn = schema(&state).await?;
     let Some(mut inv) = load_invention(&conn, id) else {
-        return Ok(err_envelope(StatusCode::NOT_FOUND, "Invention not found"));
+        return ok(invention_fail("No such invention"));
     };
     if inv.get("CreatorPlayerId").and_then(Value::as_i64) != Some(creator) {
-        return Ok(err_envelope(StatusCode::FORBIDDEN, "Not your invention"));
+        return ok(invention_fail("Not your invention"));
+    }
+    let price_in = json_i64(obj, &["Price", "price"]);
+    if let Some(price) = price_in {
+        if price > 1000 {
+            return ok(invention_fail("Price must be <= 1000"));
+        }
     }
     let now = now_iso();
-    let permission = json_i64(obj, &["Permission", "permission"]).unwrap_or(20);
-    let accessibility = json_i64(obj, &["Accessibility", "accessibility"]).unwrap_or(2);
-    let price = json_i64(obj, &["Price", "price"]).unwrap_or(0).max(0);
+    let permission = json_i64(obj, &["Permission", "permission"]);
+    let accessibility = json_i64(obj, &["Accessibility", "accessibility"]);
     let map = inv.as_object_mut().unwrap();
     map.insert("IsPublished".into(), json!(true));
-    map.insert("GeneralPermission".into(), json!(permission));
-    map.insert("Accessibility".into(), json!(accessibility));
-    map.insert("Price".into(), json!(price));
+    if let Some(p) = permission {
+        map.insert("GeneralPermission".into(), json!(p));
+    }
+    if let Some(a) = accessibility {
+        map.insert("Accessibility".into(), json!(a));
+    }
+    if let Some(p) = price_in.filter(|p| *p >= 0) {
+        map.insert("Price".into(), json!(p));
+    }
     map.insert("ModifiedAt".into(), json!(now));
     if map.get("FirstPublishedAt").map_or(true, Value::is_null) {
         map.insert("FirstPublishedAt".into(), json!(now));
     }
     let version = invention_version_bare(&conn, &inv);
     save_invention(&conn, id, creator, &inv)?;
-    let shown = invention_with_client_fields(&conn, &inv);
-    ok(json!({
-        "Status": 0,
-        "Accessibility": accessibility,
-        "Invention": shown,
-        "InventionVersion": version,
-        "Success": true,
-        "Error": null
-    }))
+    ok(invention_envelope(&conn, &inv, &version))
+}
+
+async fn invention_add_version(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    let Some(creator) = optional_claims(&state, &headers).and_then(|c| c.account_id()) else {
+        return Ok(v9_error(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    };
+    let b = body_json(&body);
+    let Some(obj) = b.as_object() else {
+        return ok(invention_fail("Invalid request body"));
+    };
+    let Some(id) = json_i64(obj, &["inventionId", "InventionId"]) else {
+        return ok(invention_fail("InventionId is required"));
+    };
+    let blob = json_str(obj, &["inventionDataFilename"])
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if blob.is_empty() {
+        return ok(invention_fail("inventionDataFilename is required"));
+    }
+    if blob.chars().count() > 256 {
+        return ok(invention_fail(
+            "inventionDataFilename must be at most 256 characters",
+        ));
+    }
+    let conn = schema(&state).await?;
+    let Some(mut inv) = load_invention(&conn, id) else {
+        return ok(invention_fail("No such invention"));
+    };
+    if inv.get("CreatorPlayerId").and_then(Value::as_i64) != Some(creator) {
+        return ok(invention_fail("Not your invention"));
+    }
+    let old_current = invention_version_bare(&conn, &inv);
+    let old_number = old_current
+        .get("VersionNumber")
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let new_number = old_number + 1;
+    let now = now_iso();
+    let mut new_version = old_current.clone();
+    if let Some(map) = new_version.as_object_mut() {
+        map.insert("VersionNumber".into(), json!(new_number));
+        map.insert("BlobName".into(), json!(blob));
+        let hash = invention_blob_hash(&conn, &blob);
+        map.insert("BlobHash".into(), hash.map_or(Value::Null, |h| json!(h)));
+        map.insert("CreatedAt".into(), json!(now));
+        for (field, keys) in [
+            (
+                "InstantiationCost",
+                &["instantiationCost", "InstantiationCost"][..],
+            ),
+            ("LightsCost", &["lightsCost", "LightsCost"][..]),
+            ("ChipsCost", &["chipsCost", "ChipsCost"][..]),
+            (
+                "CloudVariablesCost",
+                &["cloudVariablesCost", "CloudVariablesCost"][..],
+            ),
+            ("AICost", &["aiCost", "AICost"][..]),
+        ] {
+            if let Some(v) = json_i64(obj, keys) {
+                if v >= 0 {
+                    map.insert(field.into(), json!(v));
+                }
+            }
+        }
+        if let Some(v) = json_bool(obj, &["hasBetaContent", "HasBetaContent"]) {
+            map.insert("HasBetaContent".into(), json!(v));
+        }
+        if let Some(ids) = json_i64_list(obj, &["referencedInventions", "ReferencedInventions"]) {
+            map.insert("ReferencedInventions".into(), json!(ids));
+        }
+        if let Some(ids) =
+            json_string_list(obj, &["referencedUnityAssetIds", "ReferencedUnityAssetIds"])
+        {
+            map.insert("ReferencedUnityAssetIds".into(), json!(ids));
+        }
+    }
+    let mut past = invention_past_versions(&inv);
+    past.push(old_current);
+    if past.len() > 99 {
+        let drop = past.len() - 99;
+        past.drain(0..drop);
+    }
+    if let Some(map) = inv.as_object_mut() {
+        map.insert("PastVersions".into(), Value::Array(past));
+        map.insert("CurrentVersionNumber".into(), json!(new_number));
+        map.insert("LatestVersionNumber".into(), json!(new_number));
+        map.insert("CurrentVersion".into(), new_version.clone());
+        map.insert("ModifiedAt".into(), json!(now));
+        if let Some(ids) = json_i64_list(obj, &["referencedInventions", "ReferencedInventions"]) {
+            map.insert("ReferencedInventions".into(), json!(ids));
+        }
+        if let Some(ids) =
+            json_string_list(obj, &["referencedUnityAssetIds", "ReferencedUnityAssetIds"])
+        {
+            map.insert("ReferencedUnityAssetIds".into(), json!(ids));
+        }
+        if let Some(tags) = parse_tag_request(obj) {
+            map.insert("Tags".into(), Value::Array(tags));
+        }
+    }
+    save_invention(&conn, id, creator, &inv)?;
+    ok(invention_envelope(&conn, &inv, &new_version))
 }
 
 pub fn router() -> Router<AppState> {
@@ -4777,15 +5205,20 @@ pub fn router() -> Router<AppState> {
         .route("/api/inventions/v2/mine", get(inventions_mine))
         .route(
             "/api/inventions/v2/batch",
-            get(inventions_batch).post(empty_list),
+            get(inventions_batch).post(inventions_batch_post),
         )
+        .route("/api/inventions/v2/search", get(inventions_search))
         .route("/api/inventions/v2/metadata", put(invention_metadata))
         .route("/api/inventions/v4/publish", post(invention_publish))
         .route("/api/inventions/v9/save", post(invention_save_v9))
-        .route("/api/inventions/v1/toptoday", get(empty_list))
-        .route("/api/inventions/v1/featured", get(empty_list))
+        .route("/api/inventions/v8/addversion", post(invention_add_version))
+        .route("/api/inventions/v1/toptoday", get(inventions_feed))
+        .route("/api/inventions/v1/featured", get(inventions_feed))
         .route("/api/inventions/v1/featureddormskins", get(empty_list))
-        .route("/api/inventions/v1/fromcreators", get(empty_list))
+        .route(
+            "/api/inventions/v1/fromcreators",
+            get(inventions_from_creators),
+        )
         .route("/api/inventions/v1", get(invention_get))
         .route("/api/inventions/v1/version", get(invention_version_get))
         .route("/api/inventions/v1/versions", get(invention_versions_list))
@@ -4794,7 +5227,7 @@ pub fn router() -> Router<AppState> {
             "/api/inventions/v1/personaldetails/{id}",
             get(invention_personal_details),
         )
-        .route("/api/inventions/v1/tagfilters", get(empty_list))
+        .route("/api/inventions/v1/tagfilters", get(invention_tag_filters))
         .route(
             "/api/inventions/v1/specialTags",
             get(invention_special_tags),
