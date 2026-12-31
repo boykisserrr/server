@@ -60,12 +60,25 @@ async fn access_override(
     let Some(account) = account else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    let has_studio = account
+    let role_studio = account
         .roles
         .iter()
         .any(|r| matches!(r.as_str(), "betastudio" | "admin" | "developer"));
+    let is_admin = account
+        .roles
+        .iter()
+        .any(|r| matches!(r.as_str(), "admin" | "developer"));
+    let (flags, studio_grant) = {
+        let conn = state.db.lock().await;
+        let _ = crate::services::avatar_items::ensure_schema_sync(&conn);
+        (
+            crate::services::avatar_items::access_flags_sync(&conn, id),
+            crate::services::avatar_items::has_studio_grant_sync(&conn, id),
+        )
+    };
+    let has_studio = role_studio || studio_grant || flags != 0;
     let studio_access = if has_studio { 1 } else { 2 };
-    let avatar_flags = if has_studio { 1 } else { 0 };
+    let avatar_flags = if is_admin { flags | 15 } else { flags };
     let now = now_iso();
     Json(json!({
         "AccountId": id,
@@ -270,7 +283,10 @@ pub fn router() -> Router<AppState> {
             post(custom_avatar_build_new_version),
         )
         .route("/collaboration/owners-in-room", get(owners_in_room))
-        .route("/avatar-items", post(avatar_item_upload))
+        .route(
+            "/avatar-items",
+            post(crate::services::avatar_items::upload_avatar_item),
+        )
         .route("/1/apps/{secret}", get(distribution_root))
         .route("/1/apps/{secret}/{*rest}", get(distribution_rest))
         .route("/internal/cloud-builds/{*rest}", post(not_configured))

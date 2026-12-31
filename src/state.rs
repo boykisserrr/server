@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::Arc};
 use rusqlite::Connection;
 use tokio::sync::Mutex;
 
-use crate::db;
+use crate::{db, hub::NotifyHub};
 
 /// Runtime configuration. Every setting can be changed with an environment variable.
 #[derive(Clone, Debug)]
@@ -116,6 +116,7 @@ fn load_dotenv() {
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
     pub config: Arc<Config>,
+    pub hub: NotifyHub,
 }
 
 impl AppState {
@@ -132,6 +133,7 @@ impl AppState {
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
             config: Arc::new(config),
+            hub: NotifyHub::new(),
         })
     }
 }

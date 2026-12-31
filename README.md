@@ -26,8 +26,9 @@ the upstream service layout: every service has its own host name and its own rou
 - **Routing:** every service is available at a path prefix (`/auth/connect/token`,
   `/accounts/account/me`, `/api/api/config/v2`, `/rooms/rooms/hot`, `/match/player/login`)
   and at a subdomain (`auth.localhost:8787`, `accounts.localhost:8787`, and so on).
-- **Discovery:** `GET /` and `GET /ns/` return the service map. In this local rewrite the
-  URLs in that map use the public base URL plus a path prefix, so no DNS setup is needed.
+- **Discovery:** `GET /` and `GET /ns/` always return the service map, even for browser
+  requests. The HTML status page is at `GET /landing`. In this local rewrite the URLs in
+  that map use the public base URL plus a path prefix, so no DNS setup is needed.
 
 ### Service status
 
@@ -40,7 +41,8 @@ the upstream service layout: every service has its own host name and its own rou
 | `econ` | Avatar load/save, outfits, equipment, inventory, balances, item purchases, wishlist, consumables, challenges/objectives, room economy routes, catalog stubs |
 | `chat`, `clubs`, `lists`, `discovery`, `leaderboard`, `roomcomments`, `playersettings` | Core read/write flows backed by SQLite |
 | `cdn`, `storage`, `img`, `link`, `cards`, `datacollection`, `platformnotifications` | Local file store, static CDN data, image fallback, action links, and small upstream app routes |
-| `commerce`, `studio`, `ai`, `notify`, `www` | Minimal or partial. The staff website, SignalR notifications socket, real AI calls, Studio cloud builds, and real platform purchase flows are not ported |
+| `notify` | SignalR WebSocket hub at `/notify/hub/v1` with handshake, subscriptions, pings, and live or queued notification delivery, plus the REST notification routes |
+| `commerce`, `studio`, `ai`, `www` | Minimal or partial. The staff website, real AI calls, Studio cloud builds, and real platform purchase flows are not ported |
 
 There are 18,000+ lines of Rust across 27 service modules. Unported API routes generally
 return an upstream-shaped empty or no-op response so the client can keep loading; they do
@@ -64,10 +66,11 @@ cargo build --release
 ./target/release/recflare-server
 ```
 
-The default address is <http://127.0.0.1:8787>. Open it in a browser to see the landing
-page, or call the nameserver document:
+The default address is <http://127.0.0.1:8787>. The root path returns the nameserver
+document. The HTML status page is at <http://127.0.0.1:8787/landing>.
 
 ```bash
+curl http://127.0.0.1:8787/
 curl http://127.0.0.1:8787/ns/
 ```
 
@@ -151,9 +154,9 @@ Be aware of these gaps before using this as a public server:
   Local signup trusts `platform_id` while `RECFLARE_ALLOW_INSECURE_SIGNUP` is on.
 - **Email, password recovery, and two-factor authentication:** no mail sender or TOTP
   enrollment is configured; these routes return safe disabled responses.
-- **Realtime services:** the notifications SignalR WebSocket hub is not implemented (REST
-  negotiation and notification storage are). Photon and Tachyon are external services:
-  configure credentials/addresses if you run them.
+- **Realtime services:** the notifications SignalR hub is implemented, but room realtime
+  uses external Photon and Tachyon services. Configure credentials/addresses if you run
+  them.
 - **Studio and AI:** cloud builds, artifact uploads, Roomie/Maker/Game AI model calls, and
   the staff/admin website are stubs or minimal routes.
 - **Deep room/economy edge cases:** subroom permissions and unity assets, room boosts,

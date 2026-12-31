@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod api;
 pub mod auth;
+pub mod avatar_items;
 pub mod cards;
 pub mod cdn;
 pub mod chat;

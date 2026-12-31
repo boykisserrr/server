@@ -445,8 +445,29 @@ fn normalize_room(raw: Value, db_subrooms: Vec<Value>) -> Value {
                 continue;
             }
             let account_id = pick_i64(rm, &["AccountId", "accountId"]).unwrap_or(0);
-            roles.push(json!({ "AccountId": account_id, "Role": role, "InvitedRole": invited }));
+            let last_changed = pick(rm, &["LastChangedByAccountId", "lastChangedByAccountId"])
+                .cloned()
+                .unwrap_or(Value::Null);
+            roles.push(json!({
+                "AccountId": account_id,
+                "Role": role,
+                "LastChangedByAccountId": last_changed,
+                "InvitedRole": invited
+            }));
         }
+    }
+    if creator != 0
+        && !roles.iter().any(|r| {
+            r.get("AccountId").and_then(as_i64) == Some(creator)
+                && r.get("Role").and_then(as_i64) == Some(ROLE_CREATOR)
+        })
+    {
+        roles.push(json!({
+            "AccountId": creator,
+            "Role": ROLE_CREATOR,
+            "LastChangedByAccountId": Value::Null,
+            "InvitedRole": ROLE_NONE
+        }));
     }
 
     let mut loc = pick(&m, &["LocalizationContext", "localizationContext"])
@@ -945,7 +966,7 @@ fn is_searchable(room: &Value) -> bool {
         && !room_bool(room, "ExcludeFromSearch", "excludeFromSearch", false)
 }
 
-fn presence_room_id(conn: &Connection, account_id: i64) -> Option<i64> {
+fn presence_info(conn: &Connection, account_id: i64) -> Option<(i64, i64, i64)> {
     let data: Option<String> = conn
         .query_row(
             "SELECT data FROM presence WHERE account_id = ?1",
@@ -964,12 +985,24 @@ fn presence_room_id(conn: &Connection, account_id: i64) -> Option<i64> {
     {
         return None;
     }
-    value
-        .get("roomInstance")
-        .and_then(Value::as_object)
+    let ri = value.get("roomInstance").and_then(Value::as_object);
+    let room_id = ri
         .and_then(|ri| ri.get("roomId"))
         .and_then(as_i64)
-        .or_else(|| value.get("roomId").and_then(as_i64))
+        .or_else(|| value.get("roomId").and_then(as_i64))?;
+    let subroom_id = ri
+        .and_then(|ri| ri.get("subRoomId"))
+        .and_then(as_i64)
+        .unwrap_or(0);
+    let instance_id = ri
+        .and_then(|ri| ri.get("roomInstanceId"))
+        .and_then(as_i64)
+        .unwrap_or(0);
+    Some((room_id, subroom_id, instance_id))
+}
+
+fn presence_room_id(conn: &Connection, account_id: i64) -> Option<i64> {
+    presence_info(conn, account_id).map(|(room_id, _, _)| room_id)
 }
 
 fn has_friend_in_room(conn: &Connection, account_id: i64, room_id: i64) -> bool {
@@ -1563,7 +1596,8 @@ async fn dormroom_get(State(state): State<AppState>, headers: HeaderMap) -> ApiR
             "SubRoomId": sub_id, "Name": "Home", "UnitySceneId": DEFAULT_SUBROOM_SCENE,
             "MaxPlayers": 8, "Accessibility": 1, "CreatorAccountId": id
         }), room_id, 8)],
-        "Tags": [], "Roles": [], "Stats": { "CheerCount": 0, "FavoriteCount": 0, "VisitorCount": 0, "VisitCount": 0 }
+        "Tags": [], "Roles": [{ "AccountId": id, "Role": ROLE_CREATOR, "LastChangedByAccountId": Value::Null, "InvitedRole": ROLE_NONE }],
+        "Stats": { "CheerCount": 0, "FavoriteCount": 0, "VisitorCount": 0, "VisitCount": 0 }
     });
     save_room(&conn, &room)?;
     rooms.push(room);
@@ -3091,8 +3125,52 @@ fn permission_default(permission: &str, role: i64) -> &'static str {
     if allowed { "True" } else { "False" }
 }
 
-fn photon_permissions(account_id: i64, role: i64) -> Vec<Value> {
-    let mut rows = Vec::new();
+fn load_permission_overrides(conn: &Connection, room_id: i64, subroom_id: i64) -> Vec<Value> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT data FROM subroom_permissions WHERE room_id = ?1 AND subroom_id = ?2",
+            params![room_id, subroom_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    existing
+        .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn photon_permissions(account_id: i64, role: i64, overrides: &[Value]) -> Vec<Value> {
+    let mut names: Vec<String> = BUILD_PERMISSIONS.iter().map(|s| s.to_string()).collect();
+    if role >= ROLE_COOWNER {
+        for name in permission_names() {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    for entry in overrides {
+        if let Some(name) = entry.get("Permission").and_then(Value::as_str) {
+            if !name.is_empty() && !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    let type_of = |name: &str| -> i64 {
+        overrides
+            .iter()
+            .find(|o| o.get("Permission").and_then(Value::as_str) == Some(name))
+            .and_then(|o| o.get("Type"))
+            .and_then(as_i64)
+            .unwrap_or(0)
+    };
+    let default_value = |name: &str, at: i64| -> String {
+        match type_of(name) {
+            1 => "0".to_string(),
+            2 => "[]".to_string(),
+            _ => permission_default(name, at).to_string(),
+        }
+    };
     let tiers = if role >= ROLE_COOWNER {
         vec![
             ROLE_NONE,
@@ -3107,14 +3185,23 @@ fn photon_permissions(account_id: i64, role: i64) -> Vec<Value> {
     } else {
         vec![ROLE_NONE, role]
     };
+    let mut rows = Vec::new();
     for tier in tiers {
-        for permission in permission_names() {
+        for permission in &names {
+            let stored = overrides.iter().find(|o| {
+                o.get("Permission").and_then(Value::as_str) == Some(permission.as_str())
+                    && o.get("Role").and_then(as_i64) == Some(tier)
+            });
+            let value = stored
+                .and_then(|o| o.get("Value").and_then(Value::as_str))
+                .map(str::to_string)
+                .unwrap_or_else(|| default_value(permission, tier));
             rows.push(json!({
                 "Override": true,
                 "Permission": permission,
                 "Role": tier,
-                "Type": 0,
-                "Value": permission_default(permission, tier),
+                "Type": type_of(permission),
+                "Value": value,
             }));
         }
     }
@@ -3139,17 +3226,14 @@ async fn subroom_permissions_get(
     if !can_manage(&room, caller) && role == ROLE_NONE {
         return json_status(StatusCode::FORBIDDEN, json!({ "error": "Forbidden" }));
     }
+    let overrides = load_permission_overrides(&conn, room_id, subroom_id);
     json_status(
         StatusCode::OK,
         json!({
-            "Value": photon_permissions(caller, role),
+            "Value": photon_permissions(caller, role, &overrides),
             "Success": true, "Error": Value::Null, "error_id": Value::Null
         }),
     )
-    .map(|resp| {
-        let _ = subroom_id;
-        resp
-    })
 }
 
 async fn subroom_permissions_put(
@@ -3181,26 +3265,73 @@ async fn subroom_permissions_put(
     let mut stored: Vec<Value> = existing
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
-    let permission = form_first(&fields, "permission")
-        .or_else(|| form_first(&fields, "Permission"))
+    let entries: Vec<Value> = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
         .unwrap_or_default();
-    let role: i64 = form_first(&fields, "role")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    let value = form_first(&fields, "value").unwrap_or_default();
-    let override_flag = form_first(&fields, "override")
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(true);
-    if !permission.is_empty() {
+    if entries.is_empty() && !fields.is_empty() {
+        let permission = form_first(&fields, "permission")
+            .or_else(|| form_first(&fields, "Permission"))
+            .unwrap_or_default();
+        let role: i64 = form_first(&fields, "role")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let value = form_first(&fields, "value").unwrap_or_default();
+        let override_flag = form_first(&fields, "override")
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
+        if !permission.is_empty() {
+            let ty: i64 = form_first(&fields, "type")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            stored.retain(|p| {
+                !(p.get("Permission").and_then(Value::as_str) == Some(permission.as_str())
+                    && p.get("Role").and_then(as_i64) == Some(role))
+            });
+            if override_flag && !value.is_empty() {
+                stored.push(json!({ "Override": true, "Permission": permission, "Role": role, "Type": ty, "Value": value }));
+            }
+        }
+    }
+    for entry in entries {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let permission = obj
+            .get("Permission")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let Some(role) = obj.get("Role").and_then(as_i64) else {
+            continue;
+        };
+        if permission.is_empty() {
+            continue;
+        }
+        let override_flag = obj
+            .get("Override")
+            .map(|v| as_bool(v).unwrap_or(false))
+            .unwrap_or(false);
         stored.retain(|p| {
             !(p.get("Permission").and_then(Value::as_str) == Some(permission.as_str())
                 && p.get("Role").and_then(as_i64) == Some(role))
         });
-        if override_flag && !value.is_empty() {
-            let ty: i64 = form_first(&fields, "type")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            stored.push(json!({ "Override": true, "Permission": permission, "Role": role, "Type": ty, "Value": value }));
+        if override_flag {
+            let ty = obj.get("Type").and_then(as_i64).unwrap_or(0);
+            let value = match obj.get("Value") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Bool(b)) => (if *b { "True" } else { "False" }).to_string(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => String::new(),
+            };
+            stored.push(json!({
+                "Override": true,
+                "Permission": permission,
+                "Role": role,
+                "Type": ty,
+                "Value": value
+            }));
         }
     }
     conn.execute(
@@ -3210,7 +3341,7 @@ async fn subroom_permissions_put(
     )?;
     json_status(
         StatusCode::OK,
-        json!({ "Value": photon_permissions(caller, role_in(&room, caller)), "Success": true, "Error": Value::Null, "error_id": Value::Null }),
+        json!({ "Value": serve_room(room), "Success": true, "Error": Value::Null, "error_id": Value::Null }),
     )
 }
 
@@ -3730,16 +3861,22 @@ async fn publish_state_configs() -> ApiResult {
 async fn photon_access_token(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
     let account = require_account(&state, &headers).await?;
     let conn = state.db.lock().await;
-    let instance = presence_room_id(&conn, account.account_id);
-    let room_id = presence_room_id(&conn, account.account_id);
+    let presence = presence_info(&conn, account.account_id);
+    let room_id = presence.map(|(room_id, _, _)| room_id);
+    let subroom_id = presence.map(|(_, subroom_id, _)| subroom_id).unwrap_or(0);
+    let instance = presence.map(|(_, _, instance_id)| instance_id);
     let role = room_id
         .and_then(|rid| load_room(&conn, rid).ok().flatten())
         .map(|room| role_in(&room, account.account_id))
         .unwrap_or(ROLE_NONE);
+    let overrides = match room_id {
+        Some(rid) if subroom_id != 0 => load_permission_overrides(&conn, rid, subroom_id),
+        _ => Vec::new(),
+    };
     json_status(
         StatusCode::OK,
         json!({
-            "Permissions": photon_permissions(account.account_id, role),
+            "Permissions": photon_permissions(account.account_id, role, &overrides),
             "PhotonAccessToken": "",
             "RoomInstanceId": instance,
         }),

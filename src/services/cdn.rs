@@ -22,6 +22,8 @@ const NO_EXECUTE_CSP: &str = "default-src 'none'; sandbox";
 const TIP_DATA: &[u8] = include_bytes!("../../assets/media/cdn/loading-screen-tip-data.json");
 const RRPLUS_CONFIG: &[u8] = include_bytes!("../../assets/media/cdn/config/RRPlusConfig_v3.json");
 const SKU_CONFIG: &[u8] = include_bytes!("../../assets/media/cdn/config/SkuConfig_v1.json");
+const AVATAR_EFFECT_CONFIG: &[u8] =
+    include_bytes!("../../assets/media/cdn/config/AvatarEffectConfig_v3.json");
 const GUID_CONFIG: &[u8] =
     include_bytes!("../../assets/media/cdn/config/1b057e6e-979d-4f30-8856-a386f77c90da");
 
@@ -273,6 +275,7 @@ async fn config_file(
         found = match candidate.as_str() {
             "RRPlusConfig_v3.json" => Some((RRPLUS_CONFIG, "application/json")),
             "SkuConfig_v1.json" => Some((SKU_CONFIG, "application/json")),
+            "AvatarEffectConfig_v3.json" => Some((AVATAR_EFFECT_CONFIG, "application/json")),
             "1b057e6e-979d-4f30-8856-a386f77c90da" => {
                 Some((GUID_CONFIG, "application/octet-stream"))
             }
@@ -337,6 +340,20 @@ async fn serve_unity_asset(
     Err(ApiError::not_found("not_found"))
 }
 
+async fn prod_config_file(Path(name): Path<String>) -> Result<Response, ApiError> {
+    if name != "AvatarEffectConfig_v3.json" {
+        return Err(ApiError::not_found("not_found"));
+    }
+    let headers = HeaderMap::new();
+    serve_bytes(
+        AVATAR_EFFECT_CONFIG,
+        "application/json",
+        &headers,
+        false,
+        CDN_CACHE_CONTROL,
+    )
+}
+
 async fn openapi() -> ApiResult {
     ok(json!({
         "openapi": "3.1.0",
@@ -349,6 +366,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(health))
         .route("/config/LoadingScreenTipData", get(loading_tips))
+        .route("/config/Prod/{name}", get(prod_config_file))
         .route("/config/{name}", get(config_file))
         .route("/sigs/{*path}", get(serve_sig))
         .route("/room/{*path}", get(serve_room))

@@ -115,12 +115,11 @@ async fn ensure_schema(state: &AppState) -> Result<(), ApiError> {
             created_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_econ_wishlist_account ON econ_wishlist(account_id, seq DESC);
-        CREATE TABLE IF NOT EXISTS econ_saved_outfits (
+        CREATE TABLE IF NOT EXISTS outfit (
             account_id INTEGER NOT NULL,
-            slot INTEGER NOT NULL,
-            data TEXT NOT NULL,
-            updated_at INTEGER NOT NULL,
-            PRIMARY KEY (account_id, slot)
+            set_id INTEGER NOT NULL,
+            avatar TEXT NOT NULL,
+            PRIMARY KEY (account_id, set_id)
         );
         CREATE TABLE IF NOT EXISTS econ_gifts (
             gift_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -281,7 +280,7 @@ async fn saved_outfits_get(State(state): State<AppState>, headers: HeaderMap) ->
     ensure_schema(&state).await?;
     let conn = state.db.lock().await;
     let mut stmt =
-        conn.prepare("SELECT data FROM econ_saved_outfits WHERE account_id = ?1 ORDER BY slot")?;
+        conn.prepare("SELECT avatar FROM outfit WHERE account_id = ?1 ORDER BY set_id")?;
     let rows = stmt.query_map(params![id], |row| row.get::<_, String>(0))?;
     let mut out = Vec::new();
     for row in rows {
@@ -314,9 +313,9 @@ async fn saved_outfit_set(
     {
         let conn = state.db.lock().await;
         conn.execute(
-            "INSERT INTO econ_saved_outfits (account_id, slot, data, updated_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(account_id, slot) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
-            params![id, slot, value.to_string(), now_secs()],
+            "INSERT INTO outfit (account_id, set_id, avatar) VALUES (?1, ?2, ?3)
+             ON CONFLICT(account_id, set_id) DO UPDATE SET avatar = excluded.avatar",
+            params![id, slot, value.to_string()],
         )?;
     }
     if v4 {
@@ -667,22 +666,8 @@ fn wishlist_envelope(value: Value, success: bool, error: Value) -> Value {
     json!({ "Value": value, "Success": success, "Error": error, "error_id": Value::Null })
 }
 
-async fn wishlist_get(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(who): Path<String>,
-) -> ApiResult {
-    let caller = auth_id(&state, &headers).await?;
-    ensure_schema(&state).await?;
-    let account_id = if who.eq_ignore_ascii_case("me") {
-        caller
-    } else {
-        who.split('?')
-            .next()
-            .unwrap_or("")
-            .parse::<i64>()
-            .map_err(|_| ApiError::bad_request("invalid account id"))?
-    };
+async fn wishlist_list(state: &AppState, account_id: i64) -> ApiResult {
+    ensure_schema(state).await?;
     let conn = state.db.lock().await;
     let mut stmt = conn.prepare(
         "SELECT wishlist_item_id, account_id, purchasable_item_id, custom_avatar_item_id, created_at
@@ -702,6 +687,29 @@ async fn wishlist_get(
         out.push(wishlist_entry(row?));
     }
     ok(out)
+}
+
+async fn wishlist_get_me(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
+    let caller = auth_id(&state, &headers).await?;
+    wishlist_list(&state, caller).await
+}
+
+async fn wishlist_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(who): Path<String>,
+) -> ApiResult {
+    let caller = auth_id(&state, &headers).await?;
+    let account_id = if who.eq_ignore_ascii_case("me") {
+        caller
+    } else {
+        who.split('?')
+            .next()
+            .unwrap_or("")
+            .parse::<i64>()
+            .map_err(|_| ApiError::bad_request("invalid account id"))?
+    };
+    wishlist_list(&state, account_id).await
 }
 
 async fn wishlist_add(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
@@ -914,8 +922,19 @@ async fn update_objective(headers: HeaderMap, body: Bytes) -> ApiResult {
     ok(json!({ "group": group, "isCompleted": false, "clearedAt": now_iso() }))
 }
 
-async fn cleargroup() -> ApiResult {
-    ok(json!([]))
+async fn cleargroup(headers: HeaderMap, body: Bytes) -> ApiResult {
+    // 2026 client expects a single ObjectiveGroupProgress, not an array.
+    let value = parse_body_value(&headers, &body);
+    let group = match value.get("Group").or_else(|| value.get("group")) {
+        Some(Value::Number(number)) => number.as_i64().unwrap_or(0),
+        Some(Value::String(text)) => text.parse::<i64>().unwrap_or(0),
+        _ => 0,
+    };
+    ok(json!({
+        "Group": group,
+        "IsCompleted": true,
+        "ClearedAt": now_iso()
+    }))
 }
 
 async fn checklist_current(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
@@ -1370,14 +1389,47 @@ async fn ad_carousel() -> ApiResult {
     ok(json!([]))
 }
 async fn subscription_season() -> ApiResult {
-    ok(json!({ "SeasonId": 0, "IsActive": false }))
+    // 2026 builds decode an object; older builds expect []. The game builds here are
+    // 2025/2026, so serve the empty season object upstream uses for 2026.
+    ok(json!({
+        "SubscriptionSeasonId": "00000000-0000-0000-0000-000000000000",
+        "Name": "",
+        "ImageName": "",
+        "StartAt": "0001-01-01T00:00:00Z",
+        "NextSeasonStart": null,
+        "Milestones": []
+    }))
 }
 async fn campus_card_signup() -> ApiResult {
     ok(json!({ "HasClaimed": false, "IsSubscribed": false }))
 }
-async fn campus_card_update(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
-    let _ = auth_id(&state, &headers).await?;
-    ok(json!({ "IsSubscribed": false }))
+async fn campus_card_update() -> ApiResult {
+    // Bare SubscriptionInfoDTO. `{}` is read as null by the 2026 client and fails the
+    // boot sequence. Auth is optional upstream: an anonymous caller is not subscribed.
+    ok(json!({
+        "Subscription": null,
+        "PlatformAccountSubscribedPlayerId": null
+    }))
+}
+async fn time_limited_events() -> ApiResult {
+    ok(json!([]))
+}
+async fn time_limited_event(Path(id): Path<String>) -> ApiResult {
+    // Bare 7-key TimeLimitedEventDTO. `null` is rejected by the 2026 client. Keep the
+    // event inactive so the TLA recipes feature does not request extra sub-routes.
+    let (event_id, replication_id) = match id.parse::<i64>() {
+        Ok(event_id) => (event_id, "cbe9582c-6314-4ba3-ad0e-57d220b79aff".to_string()),
+        Err(_) => (1, id.to_ascii_lowercase()),
+    };
+    ok(json!({
+        "TimeLimitedEventId": event_id,
+        "ReplicationId": replication_id,
+        "Name": "Recipes",
+        "StartTime": "2025-01-01T00:00:00Z",
+        "EndTime": "2025-01-02T00:00:00Z",
+        "ConfigJson": "{\"CurrencyGrant\":null,\"XpSinks\":[],\"TeamConfig\":null}",
+        "Metadata": null
+    }))
 }
 async fn makerai_trial() -> ApiResult {
     ok(json!({ "IsEligible": false }))
@@ -1415,6 +1467,20 @@ pub fn router() -> Router<AppState> {
             post(avatar_locked_items_bulk),
         )
         .route("/api/avatar/v4/items", get(avatar_items))
+        .route(
+            "/econ/customAvatarItems/v1/owned",
+            get(custom_avatar_items_owned),
+        )
+        .route(
+            "/econ/customAvatarItems/v1/ownedby/{account_id}",
+            get(custom_avatar_items_ownedby),
+        )
+        .route(
+            "/circuitsRoomRewards/grantRoomBadge",
+            post(grant_room_badge),
+        )
+        .route("/api/timeLimitedEvents", get(time_limited_events))
+        .route("/api/timeLimitedEvents/{id}", get(time_limited_event))
         .route("/api/avatar/v2", get(avatar_get))
         .route("/api/avatar/v2/set", post(avatar_set))
         .route("/api/avatar/v2/gifts", get(gifts_get))
@@ -1452,7 +1518,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/items/purchaseInfos", post(purchase_infos))
         .route("/api/items/bulkpurchase", post(bulk_purchase))
         // Wishlist
-        .route("/api/itemWishlists/v1/wishlist/me", get(wishlist_get))
+        .route("/api/itemWishlists/v1/wishlist/me", get(wishlist_get_me))
         .route("/api/itemWishlists/v1/wishlist/{who}", get(wishlist_get))
         .route("/api/itemWishlists/v1/wishlist/add", post(wishlist_add))
         .route(
@@ -1681,6 +1747,133 @@ async fn room_currency_delete_offer_get(
 
 async fn empty_value_null() -> ApiResult {
     ok(Value::Null)
+}
+
+async fn custom_avatar_items_owned(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> ApiResult {
+    let id = auth_id(&state, &headers).await?;
+    let conn = state.db.lock().await;
+    crate::services::avatar_items::ensure_schema_sync(&conn).map_err(ApiError::from)?;
+    let owned =
+        crate::services::avatar_items::owned_items_sync(&conn, id).map_err(ApiError::from)?;
+    let quest = query_get(uri.query(), "unityAssetTarget").as_deref() == Some("2");
+    let results: Vec<Value> = owned
+        .into_iter()
+        .map(|item| {
+            if quest {
+                crate::services::avatar_items::quest_item_sync(item)
+            } else {
+                item
+            }
+        })
+        .collect();
+    let total = results.len();
+    ok(json!({ "Results": results, "TotalResults": total }))
+}
+
+async fn custom_avatar_items_ownedby(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(account_id): Path<i64>,
+    uri: Uri,
+) -> ApiResult {
+    let viewer = auth_id(&state, &headers).await?;
+    let conn = state.db.lock().await;
+    crate::services::avatar_items::ensure_schema_sync(&conn).map_err(ApiError::from)?;
+    let owned = crate::services::avatar_items::owned_items_sync(&conn, account_id)
+        .map_err(ApiError::from)?;
+    let outfit_types: Vec<i64> = crate::util::query_pairs(uri.query())
+        .into_iter()
+        .filter(|(k, _)| {
+            k.eq_ignore_ascii_case("outfitType") || k.eq_ignore_ascii_case("outfitTypes")
+        })
+        .flat_map(|(_, v)| {
+            v.split(',')
+                .filter_map(|s| s.trim().parse::<i64>().ok())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut filtered: Vec<Value> = owned
+        .into_iter()
+        .filter(|item| {
+            let accessibility = item
+                .get("Accessibility")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if viewer != account_id && accessibility == 0 {
+                return false;
+            }
+            let outfit = item.get("OutfitType").and_then(Value::as_i64).unwrap_or(0);
+            outfit_types.is_empty() || outfit_types.contains(&outfit)
+        })
+        .collect();
+    let total = filtered.len();
+    let skip = query_get(uri.query(), "skip")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let take = query_get(uri.query(), "take")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(100)
+        .clamp(1, 1000);
+    filtered = filtered.into_iter().skip(skip).take(take).collect();
+    let quest = query_get(uri.query(), "unityAssetTarget").as_deref() == Some("2");
+    if quest {
+        filtered = filtered
+            .into_iter()
+            .map(crate::services::avatar_items::quest_item_sync)
+            .collect();
+    }
+    ok(json!({ "Results": filtered, "TotalResults": total }))
+}
+
+async fn grant_room_badge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    let _ = auth_id(&state, &headers).await?;
+    let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let failed = |message: &str| json!({ "ResponseCode": 2, "ErrorMessage": message });
+    let target = parsed.get("TargetAccountId").and_then(Value::as_i64);
+    let item_id = parsed
+        .get("BadgeCustomAvatarItemId")
+        .and_then(Value::as_str);
+    let (Some(target), Some(item_id)) = (target, item_id) else {
+        return ok(failed("Badge grant is not valid."));
+    };
+    let conn = state.db.lock().await;
+    crate::services::avatar_items::ensure_schema_sync(&conn).map_err(ApiError::from)?;
+    let Some(item) = crate::services::avatar_items::get_item_pub_sync(&conn, item_id) else {
+        return ok(failed("Badge not found."));
+    };
+    let badge = item.get("OutfitType").and_then(Value::as_i64) == Some(1000);
+    let published = item
+        .get("Accessibility")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        != 0;
+    if !badge || !published {
+        return ok(failed("Badge not found."));
+    }
+    let granted = crate::services::avatar_items::grant_item_sync(
+        &conn,
+        target,
+        &crate::services::avatar_items::get_item_pub_sync(&conn, item_id)
+            .and_then(|v| {
+                v.get("CustomAvatarItemId")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            })
+            .unwrap_or_else(|| item_id.to_string()),
+    )
+    .unwrap_or(false);
+    ok(json!({
+        "ResponseCode": if granted { 0 } else { 1 },
+        "ErrorMessage": Value::Null
+    }))
 }
 
 async fn econ_not_found() -> ApiError {

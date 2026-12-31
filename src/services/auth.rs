@@ -659,7 +659,13 @@ async fn privileges(State(state): State<AppState>, headers: HeaderMap) -> ApiRes
 }
 
 async fn oculus_nonce() -> ApiResult {
-    ok(json!({ "nonce": uuid::Uuid::new_v4().to_string() }))
+    // Upstream returns a bare JSON string: 32 random bytes as 64 hex characters.
+    let nonce = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    ok(json!(nonce))
 }
 
 async fn role_lookup(
@@ -781,7 +787,7 @@ pub fn router() -> Router<AppState> {
         .route("/eac/challenge", get(eac_challenge))
         .route(
             "/cachedlogin/forplatformid/{platform}/{platform_id}",
-            get(cached_login_get),
+            get(cached_login_get).post(cached_login_get),
         )
         .route(
             "/cachedlogin/forplatformid",

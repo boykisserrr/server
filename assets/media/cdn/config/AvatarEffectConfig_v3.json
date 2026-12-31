@@ -1,0 +1,36 @@
+{
+  "AvailableEffects": [],
+  "PotionBottleOverrides": [],
+  "DriverTypeConfigs": [],
+  "AuraConfigs": [],
+  "GradientConfigs": [],
+  "AnimationCurveConfigs": [],
+  "TextureEffectConfigs": [],
+  "PlayerScaleEffectConfigs": [],
+  "PlayerTransformationEffectConfigs": [],
+  "PlayerMovementSpeedEffectConfigs": [],
+  "PlayerVelocityDriverConfig": {
+    "Id": 0,
+    "Name": "",
+    "AnimationCurve": { "CurveKeys": [] },
+    "ValueAttackRate": 0,
+    "ValueDecayRate": 0,
+    "EffectOverdrive": 1
+  },
+  "PlayerVoiceVolumeDriverConfig": {
+    "Id": 0,
+    "Name": "",
+    "AnimationCurve": { "CurveKeys": [] },
+    "ValueAttackRate": 0,
+    "ValueDecayRate": 0,
+    "EffectOverdrive": 1
+  },
+  "PlayerHighFivesDriverConfig": {
+    "Id": 0,
+    "Name": "",
+    "AnimationCurve": { "CurveKeys": [] },
+    "ValueAttackRate": 0,
+    "ValueDecayRate": 0,
+    "EffectOverdrive": 1
+  }
+}

@@ -19,9 +19,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use chrono::{DateTime, Datelike, Duration, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{
     auth::{load_account, optional_claims},
@@ -135,6 +137,11 @@ fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
             account_id INTEGER PRIMARY KEY,
             data TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS inventions (
+            invention_id INTEGER PRIMARY KEY,
+            creator_id INTEGER NOT NULL,
+            data TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS api_reports (
             report_id INTEGER PRIMARY KEY AUTOINCREMENT,
             data TEXT NOT NULL,
@@ -161,6 +168,12 @@ fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
             account_id INTEGER PRIMARY KEY,
             level INTEGER NOT NULL DEFAULT 1,
             xp INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS outfit (
+            account_id INTEGER NOT NULL,
+            set_id INTEGER NOT NULL,
+            avatar TEXT NOT NULL,
+            PRIMARY KEY (account_id, set_id)
         );
         "#,
     )
@@ -3086,7 +3099,12 @@ async fn quick_play(State(state): State<AppState>, headers: HeaderMap) -> ApiRes
     }
     let conn = schema(&state).await?;
     let _ = conn; // quick play has no stored queue yet
-    ok(json!([]))
+    // One bare object, all null = nothing pending. An array throws Malformed Response.
+    ok(json!({
+        "TargetPlayerId": null,
+        "RoomName": null,
+        "ActionCode": null
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -3114,7 +3132,26 @@ async fn vote_to_kick_reasons() -> ApiResult {
 }
 
 async fn moderation_block_details() -> ApiResult {
-    ok(json!({ "Blocked": false, "Category": 0, "Expires": null, "Message": "", "ReportId": null }))
+    // Upstream "not blocked" shape. The newer client sends POST with no body, and its
+    // decoder expects these PascalCase keys (ReportCategory is -1 when not blocked).
+    ok(json!({
+        "ReportCategory": -1,
+        "Duration": 0,
+        "GameSessionId": 0,
+        "IsHostKick": false,
+        "Message": null,
+        "PlayerIdReporter": null,
+        "IsBan": false,
+        "IsVoiceModAutoban": false,
+        "IsDeviceBan": false,
+        "IsWarning": false,
+        "VoteKickReason": null,
+        "TimeoutStartedAt": null,
+        "AssociatedAccountUsername": null,
+        "ShowCreatorCodeOfConduct": false,
+        "TopMessageOverride": null,
+        "BottomMessageOverride": null
+    }))
 }
 
 async fn report_create(
@@ -3147,6 +3184,11 @@ async fn report_create(
 
 async fn report_simple_ok() -> ApiResult {
     ok(json!({ "success": true, "error": "" }))
+}
+
+async fn hile_report() -> ApiResult {
+    // Upstream answers this report sink with a bare JSON `false`.
+    ok(json!(false))
 }
 
 async fn report_auth_ok(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
@@ -3864,6 +3906,131 @@ async fn auth_empty_ok(State(state): State<AppState>, headers: HeaderMap) -> Api
     ok(json!({}))
 }
 
+fn empty_outfit_envelope() -> Value {
+    json!({
+        "FaceFeatures": "",
+        "HairColor": "",
+        "OutfitSelections": "",
+        "SkinColor": ""
+    })
+}
+
+async fn outfits_get(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
+    let id = authed_id(&state, &headers).await?;
+    let conn = state.db.lock().await;
+    ensure_schema(&conn)?;
+    let row: Option<String> = conn
+        .query_row(
+            "SELECT avatar FROM outfit WHERE account_id = ?1 AND set_id = 0",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let outfit = row
+        .and_then(|d| serde_json::from_str::<Value>(&d).ok())
+        .unwrap_or_else(empty_outfit_envelope);
+    ok(outfit)
+}
+
+async fn outfits_put(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let id = authed_id(&state, &headers).await?;
+    let mut value: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Invalid request body" })),
+            )
+                .into_response());
+        }
+    };
+    let Some(obj) = value.as_object_mut() else {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid request body" })),
+        )
+            .into_response());
+    };
+    let slot = obj.get("Slot").and_then(Value::as_i64).unwrap_or(0);
+    obj.insert("Slot".into(), json!(slot));
+    let conn = state.db.lock().await;
+    ensure_schema(&conn)?;
+    conn.execute(
+        "INSERT INTO outfit (account_id, set_id, avatar) VALUES (?1, ?2, ?3)
+         ON CONFLICT(account_id, set_id) DO UPDATE SET avatar = excluded.avatar",
+        params![id, slot, value.to_string()],
+    )?;
+    ok(json!({ "Success": true, "Error": null, "error_id": null }))
+}
+
+async fn outfits_bulk(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let _ = authed_id(&state, &headers).await?;
+    let value: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Invalid request body" })),
+            )
+                .into_response());
+        }
+    };
+    let Some(obj) = value.as_object() else {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid request body" })),
+        )
+            .into_response());
+    };
+    let mut ids: Vec<i64> = Vec::new();
+    if let Some(arr) = obj.get("AccountIds").and_then(Value::as_array) {
+        for id in arr.iter().filter_map(Value::as_i64) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    if ids.len() > 99 {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "At most 99 accounts per request" })),
+        )
+            .into_response());
+    }
+    let conn = state.db.lock().await;
+    ensure_schema(&conn)?;
+    let mut map = Map::new();
+    for account_id in ids {
+        let row: Option<String> = conn
+            .query_row(
+                "SELECT avatar FROM outfit WHERE account_id = ?1 AND set_id = 0",
+                params![account_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(outfit) = row.and_then(|d| serde_json::from_str::<Value>(&d).ok()) {
+            map.insert(account_id.to_string(), outfit);
+        }
+    }
+    ok(json!({ "OutfitsByAccountId": Value::Object(map) }))
+}
+
+async fn outfits_saved_get(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
+    let id = authed_id(&state, &headers).await?;
+    let conn = state.db.lock().await;
+    ensure_schema(&conn)?;
+    let mut stmt =
+        conn.prepare("SELECT avatar FROM outfit WHERE account_id = ?1 ORDER BY set_id")?;
+    let rows = stmt.query_map(params![id], |row| row.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        if let Ok(v) = serde_json::from_str::<Value>(&row?) {
+            out.push(v);
+        }
+    }
+    ok(out)
+}
+
 async fn auth_empty_result_set(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
     if optional_claims(&state, &headers)
         .and_then(|c| c.account_id())
@@ -3898,6 +4065,471 @@ async fn fallback(method: Method, uri: Uri) -> Response {
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Inventions (saved locally so Inventor-made audio inventions show up in game and on the site)
+// ---------------------------------------------------------------------------
+
+fn base64_sha256(bytes: &[u8]) -> String {
+    BASE64_STANDARD.encode(Sha256::digest(bytes))
+}
+
+fn invention_blob_hash(conn: &Connection, blob: &str) -> Option<String> {
+    let blob = blob.trim().trim_start_matches('/');
+    if blob.is_empty() {
+        return None;
+    }
+    let key = format!("invention/{blob}");
+    conn.query_row("SELECT data FROM files WHERE file_key = ?1", [key], |row| {
+        row.get::<_, Vec<u8>>(0)
+    })
+    .optional()
+    .ok()
+    .flatten()
+    .map(|data| base64_sha256(&data))
+}
+
+fn invention_version_bare(conn: &Connection, inv: &Value) -> Value {
+    let mut version = inv
+        .get("CurrentVersion")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let Some(map) = version.as_object_mut() else {
+        return json!({});
+    };
+    let replication = inv
+        .get("ReplicationId")
+        .cloned()
+        .unwrap_or_else(|| json!(""));
+    map.entry("ReplicationId".to_string())
+        .or_insert(replication);
+    let blob = map
+        .get("BlobName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let hash = map
+        .get("BlobHash")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| invention_blob_hash(conn, &blob));
+    map.insert("BlobHash".into(), hash.map_or(Value::Null, |h| json!(h)));
+    map.entry("HasBetaContent".to_string())
+        .or_insert(json!(false));
+    map.entry("UgcAccessibility".to_string())
+        .or_insert(Value::Null);
+    map.entry("ReferencedInventions".to_string())
+        .or_insert_with(|| {
+            inv.get("ReferencedInventions")
+                .cloned()
+                .unwrap_or(json!([]))
+        });
+    map.entry("ReferencedUnityAssetIds".to_string())
+        .or_insert_with(|| {
+            inv.get("ReferencedUnityAssetIds")
+                .cloned()
+                .unwrap_or(json!([]))
+        });
+    map.entry("CreatedAt".to_string())
+        .or_insert_with(|| inv.get("CreatedAt").cloned().unwrap_or(json!("")));
+    version
+}
+
+/// Add the flat fields the 2025 Maker Pen client reads from invention lists.
+/// An invention that says UgcVersion 0 is hidden from that list.
+fn invention_with_client_fields(conn: &Connection, inv: &Value) -> Value {
+    let mut out = inv.clone();
+    let version = invention_version_bare(conn, inv);
+    let Some(map) = out.as_object_mut() else {
+        return out;
+    };
+    let current = map
+        .get("CurrentVersionNumber")
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let ugc = map
+        .get("UgcVersion")
+        .and_then(Value::as_i64)
+        .filter(|v| *v != 0)
+        .unwrap_or(1);
+    map.insert("UgcVersion".into(), json!(ugc));
+    map.insert("LatestVersionNumber".into(), json!(current));
+    map.entry("ForceCannotPublish".to_string())
+        .or_insert(json!(false));
+    map.entry("IsRecRoomApproved".to_string())
+        .or_insert(json!(false));
+    map.entry("DisplayMetadataJson".to_string())
+        .or_insert(Value::Null);
+    map.insert("CurrentVersion".into(), version);
+    out
+}
+
+fn invention_envelope(conn: &Connection, inv: &Value, version: &Value) -> Value {
+    let shown = invention_with_client_fields(conn, inv);
+    json!({
+        "Value": {
+            "Status": 0,
+            "Invention": shown,
+            "InventionVersion": version,
+            "TagsResponse": { "Result": 0, "Tags": [] }
+        },
+        "Success": true,
+        "Error": null,
+        "error_id": null
+    })
+}
+
+fn load_invention(conn: &Connection, id: i64) -> Option<Value> {
+    conn.query_row(
+        "SELECT data FROM inventions WHERE invention_id = ?1",
+        [id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+}
+
+fn save_invention(conn: &Connection, id: i64, creator: i64, data: &Value) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO inventions (invention_id, creator_id, data) VALUES (?1, ?2, ?3)
+         ON CONFLICT(invention_id) DO UPDATE SET data = excluded.data",
+        params![id, creator, data.to_string()],
+    )?;
+    Ok(())
+}
+
+async fn invention_save_v9(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    let Some(creator) = optional_claims(&state, &headers).and_then(|c| c.account_id()) else {
+        return Ok(internal_unauthorized());
+    };
+    let b = body_json(&body);
+    let Some(obj) = b.as_object() else {
+        return Ok(err_envelope(StatusCode::BAD_REQUEST, "Invalid body"));
+    };
+    let blob = json_str(obj, &["inventionDataFilename"])
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if blob.is_empty() {
+        return Ok(err_envelope(
+            StatusCode::BAD_REQUEST,
+            "inventionDataFilename is required",
+        ));
+    }
+    let name = json_str(obj, &["name"])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Untitled")
+        .chars()
+        .take(64)
+        .collect::<String>();
+    let description = json_str(obj, &["description"])
+        .unwrap_or("")
+        .chars()
+        .take(512)
+        .collect::<String>();
+    let image_name = json_str(obj, &["imageName"]).unwrap_or("").to_string();
+    let now = now_iso();
+    let conn = schema(&state).await?;
+    let id: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(invention_id), 100000) + 1 FROM inventions",
+        [],
+        |row| row.get(0),
+    )?;
+    let replication_id = uuid::Uuid::new_v4().to_string();
+    let blob_hash = invention_blob_hash(&conn, &blob);
+    let version = json!({
+        "InventionId": id,
+        "ReplicationId": replication_id,
+        "VersionNumber": 1,
+        "InstantiationCost": json_i64(obj, &["instantiationCost"]).unwrap_or(0),
+        "LightsCost": json_i64(obj, &["lightsCost"]).unwrap_or(0),
+        "ChipsCost": json_i64(obj, &["chipsCost"]).unwrap_or(0),
+        "CloudVariablesCost": json_i64(obj, &["cloudVariablesCost"]).unwrap_or(0),
+        "AICost": json_i64(obj, &["aiCost"]).unwrap_or(0),
+        "BlobName": blob,
+        "BlobHash": blob_hash,
+        "HasBetaContent": false,
+        "UgcAccessibility": null,
+        "ReferencedInventions": [],
+        "ReferencedUnityAssetIds": [],
+        "CreatedAt": now
+    });
+    let inv = json!({
+        "InventionId": id,
+        "ReplicationId": replication_id,
+        "CreatorPlayerId": creator,
+        "Name": name,
+        "Description": description,
+        "ImageName": image_name,
+        "CurrentVersionNumber": 1,
+        "LatestVersionNumber": 1,
+        "UgcVersion": json_i64(obj, &["ugcVersion"]).filter(|v| *v != 0).unwrap_or(1),
+        "ForceCannotPublish": false,
+        "IsRecRoomApproved": false,
+        "DisplayMetadataJson": json_str(obj, &["displayMetadataJson"]).map(|s| json!(s)).unwrap_or(Value::Null),
+        "CurrentVersion": version.clone(),
+        "Accessibility": 0,
+        "IsPublished": false,
+        "IsFeatured": false,
+        "ModifiedAt": now,
+        "CreatedAt": now,
+        "FirstPublishedAt": null,
+        "CreationRoomId": json_i64(obj, &["creationRoomId"]).unwrap_or(0),
+        "NumPlayersHaveUsedInRoom": 0,
+        "NumDownloads": 0,
+        "CheerCount": 0,
+        "CreatorPermission": 0,
+        "GeneralPermission": 20,
+        "IsAGInvention": false,
+        "IsCertifiedInvention": false,
+        "Price": 0,
+        "AllowTrial": false,
+        "HideFromPlayer": false,
+        "ReferencedInventions": [],
+        "Tags": []
+    });
+    save_invention(&conn, id, creator, &inv)?;
+    ok(invention_envelope(&conn, &inv, &version))
+}
+
+async fn inventions_mine(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
+    let Some(creator) = optional_claims(&state, &headers).and_then(|c| c.account_id()) else {
+        return Ok(internal_unauthorized());
+    };
+    let conn = schema(&state).await?;
+    let mut out = Vec::new();
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT data FROM inventions WHERE creator_id = ?1 ORDER BY invention_id DESC")
+    {
+        if let Ok(rows) = stmt.query_map([creator], |row| row.get::<_, String>(0)) {
+            for raw in rows.flatten() {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    out.push(invention_with_client_fields(&conn, &v));
+                }
+            }
+        }
+    }
+    ok(Value::Array(out))
+}
+
+async fn inventions_batch(State(state): State<AppState>, uri: Uri) -> ApiResult {
+    let conn = schema(&state).await?;
+    let mut out = Vec::new();
+    for (k, v) in query_pairs(uri.query()) {
+        if k == "id" {
+            for part in v.split(',') {
+                if let Ok(id) = part.trim().parse::<i64>() {
+                    if let Some(inv) = load_invention(&conn, id) {
+                        out.push(invention_with_client_fields(&conn, &inv));
+                    }
+                }
+            }
+        }
+    }
+    ok(Value::Array(out))
+}
+
+async fn invention_get(State(state): State<AppState>, uri: Uri) -> ApiResult {
+    let id = query_pairs(uri.query())
+        .into_iter()
+        .find(|(k, _)| k == "inventionId")
+        .and_then(|(_, v)| v.parse::<i64>().ok());
+    let Some(id) = id else {
+        return ok(Value::Null);
+    };
+    let conn = schema(&state).await?;
+    match load_invention(&conn, id) {
+        Some(inv) => ok(invention_with_client_fields(&conn, &inv)),
+        None => ok(Value::Null),
+    }
+}
+
+async fn invention_version_get(State(state): State<AppState>, uri: Uri) -> ApiResult {
+    let params = query_pairs(uri.query());
+    let find = |key: &str| {
+        params
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .and_then(|(_, v)| v.trim().parse::<i64>().ok())
+    };
+    let Some(id) = find("inventionId") else {
+        return Ok(err_envelope(
+            StatusCode::BAD_REQUEST,
+            "inventionId is required",
+        ));
+    };
+    let Some(version) = find("version") else {
+        return Ok(err_envelope(StatusCode::BAD_REQUEST, "version is required"));
+    };
+    let conn = schema(&state).await?;
+    let Some(inv) = load_invention(&conn, id) else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    let current = inv
+        .get("CurrentVersionNumber")
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    if version != 0 && version != current {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    ok(invention_version_bare(&conn, &inv))
+}
+
+async fn invention_versions_list(State(state): State<AppState>, uri: Uri) -> ApiResult {
+    let id = query_pairs(uri.query())
+        .into_iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("inventionId"))
+        .and_then(|(_, v)| v.trim().parse::<i64>().ok());
+    let Some(id) = id else {
+        return Ok(err_envelope(
+            StatusCode::BAD_REQUEST,
+            "inventionId is required",
+        ));
+    };
+    let conn = schema(&state).await?;
+    let Some(inv) = load_invention(&conn, id) else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    ok(json!([invention_version_bare(&conn, &inv)]))
+}
+
+async fn invention_details(State(state): State<AppState>, uri: Uri) -> ApiResult {
+    let id = query_pairs(uri.query())
+        .into_iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("inventionId"))
+        .and_then(|(_, v)| v.trim().parse::<i64>().ok());
+    let Some(id) = id else {
+        return Ok(err_envelope(
+            StatusCode::BAD_REQUEST,
+            "inventionId is required",
+        ));
+    };
+    let conn = schema(&state).await?;
+    if load_invention(&conn, id).is_none() {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    ok(json!({ "Tags": [] }))
+}
+
+async fn invention_personal_details(
+    State(state): State<AppState>,
+    Path(_id): Path<i64>,
+) -> ApiResult {
+    let _ = schema(&state).await?;
+    ok(json!({ "IsCheering": false }))
+}
+
+async fn invention_special_tags() -> ApiResult {
+    ok(json!({ "AutoTags": [], "AGOnlyTags": [] }))
+}
+
+async fn invention_metadata(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    let Some(creator) = optional_claims(&state, &headers).and_then(|c| c.account_id()) else {
+        return Ok(internal_unauthorized());
+    };
+    let b = body_json(&body);
+    let Some(obj) = b.as_object() else {
+        return Ok(err_envelope(StatusCode::BAD_REQUEST, "Invalid body"));
+    };
+    let Some(id) = json_i64(obj, &["InventionId", "inventionId"]) else {
+        return Ok(err_envelope(
+            StatusCode::BAD_REQUEST,
+            "InventionId is required",
+        ));
+    };
+    let conn = schema(&state).await?;
+    let Some(mut inv) = load_invention(&conn, id) else {
+        return Ok(err_envelope(StatusCode::NOT_FOUND, "Invention not found"));
+    };
+    if inv.get("CreatorPlayerId").and_then(Value::as_i64) != Some(creator) {
+        return Ok(err_envelope(StatusCode::FORBIDDEN, "Not your invention"));
+    }
+    let map = inv.as_object_mut().unwrap();
+    if let Some(v) = json_str(obj, &["Name", "name"]) {
+        map.insert("Name".into(), json!(v.chars().take(64).collect::<String>()));
+    }
+    if let Some(v) = json_str(obj, &["Description", "description"]) {
+        map.insert(
+            "Description".into(),
+            json!(v.chars().take(512).collect::<String>()),
+        );
+    }
+    if let Some(v) = json_str(obj, &["LongDescription", "longDescription"]) {
+        map.insert(
+            "LongDescription".into(),
+            json!(v.chars().take(4096).collect::<String>()),
+        );
+    }
+    if let Some(v) = json_str(obj, &["ImageName", "imageName"]) {
+        map.insert("ImageName".into(), json!(v));
+    }
+    map.insert("ModifiedAt".into(), json!(now_iso()));
+    let version = invention_version_bare(&conn, &inv);
+    save_invention(&conn, id, creator, &inv)?;
+    ok(invention_envelope(&conn, &inv, &version))
+}
+
+async fn invention_publish(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    let Some(creator) = optional_claims(&state, &headers).and_then(|c| c.account_id()) else {
+        return Ok(internal_unauthorized());
+    };
+    let b = body_json(&body);
+    let Some(obj) = b.as_object() else {
+        return Ok(err_envelope(StatusCode::BAD_REQUEST, "Invalid body"));
+    };
+    let Some(id) = json_i64(obj, &["InventionId", "inventionId"]) else {
+        return Ok(err_envelope(
+            StatusCode::BAD_REQUEST,
+            "InventionId is required",
+        ));
+    };
+    let conn = schema(&state).await?;
+    let Some(mut inv) = load_invention(&conn, id) else {
+        return Ok(err_envelope(StatusCode::NOT_FOUND, "Invention not found"));
+    };
+    if inv.get("CreatorPlayerId").and_then(Value::as_i64) != Some(creator) {
+        return Ok(err_envelope(StatusCode::FORBIDDEN, "Not your invention"));
+    }
+    let now = now_iso();
+    let permission = json_i64(obj, &["Permission", "permission"]).unwrap_or(20);
+    let accessibility = json_i64(obj, &["Accessibility", "accessibility"]).unwrap_or(2);
+    let price = json_i64(obj, &["Price", "price"]).unwrap_or(0).max(0);
+    let map = inv.as_object_mut().unwrap();
+    map.insert("IsPublished".into(), json!(true));
+    map.insert("GeneralPermission".into(), json!(permission));
+    map.insert("Accessibility".into(), json!(accessibility));
+    map.insert("Price".into(), json!(price));
+    map.insert("ModifiedAt".into(), json!(now));
+    if map.get("FirstPublishedAt").map_or(true, Value::is_null) {
+        map.insert("FirstPublishedAt".into(), json!(now));
+    }
+    let version = invention_version_bare(&conn, &inv);
+    save_invention(&conn, id, creator, &inv)?;
+    let shown = invention_with_client_fields(&conn, &inv);
+    ok(json!({
+        "Status": 0,
+        "Accessibility": accessibility,
+        "Invention": shown,
+        "InventionVersion": version,
+        "Success": true,
+        "Error": null
+    }))
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -4047,7 +4679,7 @@ pub fn router() -> Router<AppState> {
         // Moderation
         .route(
             "/api/PlayerReporting/v1/moderationBlockDetails",
-            get(moderation_block_details),
+            get(moderation_block_details).post(moderation_block_details),
         )
         .route(
             "/api/PlayerReporting/v1/voteToKickReasons",
@@ -4055,7 +4687,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/PlayerReporting/v1/referee", post(report_simple_ok))
         .route("/api/referee/files", get(empty_list))
-        .route("/api/PlayerReporting/v1/hile", post(report_simple_ok))
+        .route("/api/PlayerReporting/v1/hile", post(hile_report))
         .route("/api/PlayerReporting/v3/create", post(report_create))
         .route("/api/PlayerReporting/v3/voteToKick", post(report_simple_ok))
         .route("/api/PlayerReporting/v1/instantKick", post(report_auth_ok))
@@ -4139,39 +4771,35 @@ pub fn router() -> Router<AppState> {
         // Inventory / outfits / avatar / invention read stubs
         .route("/api/equipment/v2/getUnlocked", get(empty_list))
         .route("/api/consumables/v2/getUnlocked", get(auth_empty_list))
-        .route("/outfits/me", get(auth_empty_list).put(auth_empty_ok))
-        .route("/outfits/bulk", post(empty_list))
-        .route("/outfits/me/saved", get(auth_empty_list))
-        .route("/api/inventions/v2/mine", get(auth_empty_list))
-        .route("/api/inventions/v2/batch", get(empty_list).post(empty_list))
+        .route("/outfits/me", get(outfits_get).put(outfits_put))
+        .route("/outfits/bulk", post(outfits_bulk))
+        .route("/outfits/me/saved", get(outfits_saved_get))
+        .route("/api/inventions/v2/mine", get(inventions_mine))
+        .route(
+            "/api/inventions/v2/batch",
+            get(inventions_batch).post(empty_list),
+        )
+        .route("/api/inventions/v2/metadata", put(invention_metadata))
+        .route("/api/inventions/v4/publish", post(invention_publish))
+        .route("/api/inventions/v9/save", post(invention_save_v9))
         .route("/api/inventions/v1/toptoday", get(empty_list))
         .route("/api/inventions/v1/featured", get(empty_list))
         .route("/api/inventions/v1/featureddormskins", get(empty_list))
         .route("/api/inventions/v1/fromcreators", get(empty_list))
-        .route("/api/inventions/v1", get(empty_list))
+        .route("/api/inventions/v1", get(invention_get))
+        .route("/api/inventions/v1/version", get(invention_version_get))
+        .route("/api/inventions/v1/versions", get(invention_versions_list))
+        .route("/api/inventions/v1/details", get(invention_details))
+        .route(
+            "/api/inventions/v1/personaldetails/{id}",
+            get(invention_personal_details),
+        )
         .route("/api/inventions/v1/tagfilters", get(empty_list))
-        .route("/api/inventions/v1/specialTags", get(empty_list))
-        .route("/api/customAvatarItems/v1/featured", get(empty_list))
-        .route("/api/customAvatarItems/v1/hot", get(empty_list))
-        .route("/api/customAvatarItems/v1/search", get(empty_list))
-        .route("/api/customAvatarItems/v1/bulk", post(empty_list))
-        .route("/api/customAvatarItems/v1/itemsets", get(auth_empty_list))
-        .route("/api/customAvatarItems/v1/me", get(auth_empty_result_set))
         .route(
-            "/api/customAvatarItems/v1/isCreationAllowedForAccount",
-            get(|| async { Json(json!(false)) }),
+            "/api/inventions/v1/specialTags",
+            get(invention_special_tags),
         )
-        .route(
-            "/api/customAvatarItems/v1/isCreationEnabled",
-            get(|| async { Json(json!(false)) }),
-        )
-        .route(
-            "/api/customAvatarItems/v1/isRenderingEnabled",
-            get(|| async { Json(json!(true)) }),
-        )
-        .route(
-            "/api/customAvatarItems/v1/minPriceForPublicItem",
-            get(|| async { Json(json!(100)) }),
-        )
+        .merge(crate::services::avatar_items::router())
+        .merge(crate::services::www::bff_router())
         .fallback(fallback)
 }

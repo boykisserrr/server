@@ -5,6 +5,7 @@ use axum::{
     body::Body,
     extract::State,
     http::{HeaderValue, Method, Request, StatusCode, Uri, header},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
 };
 use tower::ServiceExt;
@@ -151,7 +152,16 @@ pub fn build_app(state: AppState) -> Router {
     let services = build_services(&state);
     Router::new()
         .fallback(dispatch)
+        .layer(middleware::from_fn(log_request))
         .with_state(DispatchState { state, services })
+}
+
+async fn log_request(req: axum::extract::Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let response = next.run(req).await;
+    eprintln!("[req] {method} {path} -> {}", response.status().as_u16());
+    response
 }
 
 #[derive(Clone)]
@@ -164,18 +174,12 @@ async fn dispatch(State(ds): State<DispatchState>, req: Request<Body>) -> Respon
     if req.method() == Method::OPTIONS {
         return with_cors(StatusCode::NO_CONTENT.into_response());
     }
-    let accept_html = req
-        .headers()
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.contains("text/html"))
-        .unwrap_or(false);
     let raw_path = req.uri().path().to_string();
     let query = req.uri().query().map(str::to_string);
 
-    // Browser landing page at the root. API clients and game discovery requests get
-    // the service-discovery JSON instead.
-    if raw_path == "/" && accept_html {
+    // The root path always serves the nameserver document. The HTML status page
+    // lives at /landing so browser requests to / do not hide the discovery JSON.
+    if raw_path == "/landing" {
         return with_cors(Html(landing_page(&ds.state)).into_response());
     }
     if raw_path == "/favicon.ico" {
@@ -309,7 +313,7 @@ ul {{ columns:3; padding-left:20px; }} a {{ color:#ffa27a; }}
 </div>
 <h2>Quick start</h2>
 <p class="note">A local admin account is seeded as <code>admin</code> with password <code>admin</code>. Change it before you expose this server to a network.</p>
-<pre>curl {base}/ns/
+<pre>curl {base}/
 curl -X POST {base}/auth/connect/token \\
   -d 'grant_type=password&amp;username=admin&amp;password=admin&amp;ver=20230414'
 curl {base}/api/api/config/v2
@@ -318,7 +322,7 @@ curl {base}/accounts/account/me -H "Authorization: Bearer TOKEN"</pre>
 <h2>Services</h2>
 <ul>{services}</ul>
 <h2>Notes</h2>
-<p>The game client can use this server with a nameserver patch pointing at <code>{base}/ns/</code>. Every service is also reachable by subdomain (for example <code>auth.localhost</code>) and by path prefix (for example <code>/auth/connect/token</code>).</p>
+<p>The game client can use this server with a nameserver patch pointing at <code>{base}/</code> (or <code>{base}/ns/</code>). Every service is also reachable by subdomain (for example <code>auth.localhost</code>) and by path prefix (for example <code>/auth/connect/token</code>).</p>
 <p>This is a fan-made preservation project. It is not affiliated with Rec Room Inc.</p>
 </main></body></html>"#,
         version = env!("CARGO_PKG_VERSION")

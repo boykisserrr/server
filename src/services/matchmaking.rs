@@ -24,7 +24,6 @@ use crate::{
 const PRESENCE_TTL_SECONDS: i64 = 900;
 const PRESENCE_REFRESH_THRESHOLD: i64 = 300;
 const INSTANCE_ID_BASE: i64 = 1_000_000;
-const DORM_ROOM_BASE: i64 = 100_000;
 const EMPTY_GUID: &str = "00000000-0000-0000-0000-000000000000";
 
 const DORM_SCENE: &str = "76d98498-60a1-430c-ab76-b54a29b7a163";
@@ -494,63 +493,126 @@ fn account_username(conn: &Connection, account_id: i64) -> String {
         .unwrap_or_else(|| format!("Player{account_id}"))
 }
 
+fn can_manage_dorm(room: &Value, account_id: i64) -> bool {
+    if room_creator(room) == Some(account_id) {
+        return true;
+    }
+    room.get("Roles")
+        .and_then(Value::as_array)
+        .map(|roles| {
+            roles.iter().any(|role| {
+                value_i64(role, &["AccountId", "accountId"]) == Some(account_id)
+                    && matches!(value_i64(role, &["Role", "role"]), Some(30) | Some(255))
+            })
+        })
+        .unwrap_or(false)
+}
+
 fn ensure_player_dorm(conn: &Connection, account_id: i64) -> rusqlite::Result<RoomInfo> {
-    let dorm_id = DORM_ROOM_BASE + account_id;
-    let existing: Option<String> = conn
+    // Use the dorm picked through rooms `PUT /dormroom/me` while it is still valid.
+    let picked: Option<String> = conn
         .query_row(
-            "SELECT data FROM rooms WHERE room_id = ?1",
-            params![dorm_id],
+            "SELECT value FROM player_settings WHERE account_id = ?1 AND key = 'dormRoomId'",
+            params![account_id],
             |row| row.get(0),
         )
         .optional()?;
-    if let Some(data) = existing {
-        if let Ok(room) = serde_json::from_str::<Value>(&data) {
-            let mut info = room_info(&room, Some(dorm_id), None);
+    if let Some(raw) = picked {
+        if let Ok(room_id) = raw.trim().parse::<i64>() {
+            let data: Option<String> = conn
+                .query_row(
+                    "SELECT data FROM rooms WHERE room_id = ?1",
+                    params![room_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(room) = data.and_then(|d| serde_json::from_str::<Value>(&d).ok()) {
+                if room_is_dorm(&room) && can_manage_dorm(&room, account_id) {
+                    let mut info = room_info(&room, Some(room_id), None);
+                    info.is_dorm = true;
+                    info.is_public = false;
+                    return Ok(info);
+                }
+            }
+        }
+    }
+
+    // Otherwise use the player's oldest dorm room, created by rooms on first access.
+    let mut stmt = conn.prepare("SELECT room_id, data FROM rooms ORDER BY room_id ASC")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (room_id, data) = row?;
+        let Ok(room) = serde_json::from_str::<Value>(&data) else {
+            continue;
+        };
+        if room_is_dorm(&room) && room_creator(&room) == Some(account_id) {
+            let mut info = room_info(&room, Some(room_id), None);
             info.is_dorm = true;
             info.is_public = false;
-            info.room_id = dorm_id;
-            info.sub_room_id = dorm_id;
-            info.max_capacity = value_i64(&room, &["maxPlayers", "MaxPlayers"]).unwrap_or(4);
-            info.location = value_str(&room, &["unitySceneId", "UnitySceneId"])
-                .unwrap_or(DORM_SCENE)
-                .to_string();
-            info.name = format!("@{}'s Dorm", account_username(conn, account_id));
             return Ok(info);
         }
     }
 
+    // No dorm yet: provision one in the same shape rooms serves.
+    let dorm_id: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(room_id), 1) + 1 FROM rooms",
+        [],
+        |row| row.get(0),
+    )?;
+    let dorm_id = dorm_id.max(5);
+    let sub_id: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(subroom_id), 0) + 1 FROM subrooms",
+        [],
+        |row| row.get(0),
+    )?;
+    let sub_id = sub_id.max(dorm_id.saturating_mul(100).saturating_add(1));
     let username = account_username(conn, account_id);
     let name = format!("@{username}'s Dorm");
-    let template: Option<Value> = conn
-        .query_row("SELECT data FROM rooms WHERE room_id = 1", [], |row| {
-            row.get::<_, String>(0)
-        })
-        .optional()?
-        .and_then(|d| serde_json::from_str(&d).ok());
-    let mut room = template.unwrap_or_else(|| json!({}));
-    let obj = room.as_object_mut().expect("room object");
-    obj.insert("roomId".into(), json!(dorm_id));
-    obj.insert("name".into(), json!(name));
-    obj.insert("description".into(), json!("Your personal dorm room."));
-    obj.insert("creatorAccountId".into(), json!(account_id));
-    obj.insert("isDorm".into(), json!(true));
-    obj.insert("isPublic".into(), json!(false));
-    obj.insert("isPublished".into(), json!(true));
-    obj.insert("maxPlayers".into(), json!(4));
-    obj.insert("imageName".into(), json!("DormRoom"));
-    obj.insert("unitySceneId".into(), json!(DORM_SCENE));
-    obj.insert("roomType".into(), json!(1));
+    let now = now_iso();
+    let room = json!({
+        "RoomId": dorm_id,
+        "Name": name,
+        "Description": "Your personal dorm room.",
+        "ImageName": "DormRoom",
+        "CreatorAccountId": account_id,
+        "Accessibility": 0,
+        "PublishState": 2,
+        "IsDorm": true,
+        "IsRRO": false,
+        "CreatedAt": now,
+        "PublishedAt": now,
+        "MaxPlayers": 8,
+        "SubRooms": [{
+            "SubRoomId": sub_id,
+            "RoomId": dorm_id,
+            "Name": "Home",
+            "UnitySceneId": DORM_SCENE,
+            "MaxPlayers": 8,
+            "Accessibility": 1,
+            "CreatorAccountId": account_id
+        }],
+        "Tags": [],
+        "Roles": [{ "AccountId": account_id, "Role": 255, "LastChangedByAccountId": Value::Null, "InvitedRole": 0 }],
+        "Stats": { "CheerCount": 0, "FavoriteCount": 0, "VisitorCount": 0, "VisitCount": 0 }
+    });
     conn.execute(
-        "INSERT OR REPLACE INTO rooms (room_id, data) VALUES (?1, ?2)",
+        "INSERT INTO rooms (room_id, data) VALUES (?1, ?2)",
         params![dorm_id, room.to_string()],
+    )?;
+    conn.execute(
+        "INSERT INTO player_settings (account_id, key, value) VALUES (?1, 'dormRoomId', ?2)
+         ON CONFLICT(account_id, key) DO UPDATE SET value = excluded.value",
+        params![account_id, dorm_id.to_string()],
     )?;
 
     Ok(RoomInfo {
         room_id: dorm_id,
-        sub_room_id: dorm_id,
+        sub_room_id: sub_id,
         location: DORM_SCENE.into(),
         name,
-        max_capacity: 4,
+        max_capacity: 8,
         is_dorm: true,
         is_public: false,
         is_published: true,
